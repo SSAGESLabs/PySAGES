@@ -50,13 +50,18 @@ the host: call ``pysages.run(method, ..., jit_compile=False)``, which also appli
 
 .. rubric:: Free-energy readout
 
-The learned network estimates the free energy, :func:`pysages.methods.vesper.free_energy`
-evaluates it. The bias of level :math:`k` is :math:`b_k = -(1 - \alpha_k) G`, and
-:func:`pysages.methods.vesper.level_reduced_energies` gives :math:`b_k / kT`, with which the
-physical samples of all levels are pooled by MBAR (:func:`pysages.replicas.mbar`,
-:func:`pysages.replicas.reweight` and :func:`pysages.replicas.pool`) and weighted to the unbiased
-system. The scripts in ``examples/jax-md/vesper`` show a single replica, a ladder with exchanges
-and the pooled readout on the Mueller-Brown surface.
+The learned network estimates the free energy. Evaluate it with
+:func:`pysages.methods.vesper.free_energy`. For a fixed network and conservative bias,
+:func:`pysages.methods.vesper.level_reduced_energies` evaluates each level's reduced
+bias on every configuration. For the uncapped bias this is
+:math:`-(1 - \alpha_k) G / kT`. Use these values with MBAR
+(:func:`pysages.replicas.mbar` and :func:`pysages.replicas.pool`) to reweight
+equilibrated samples from fixed-bias replicas to the unbiased ensemble.
+
+An adaptive training trajectory generally samples a changing bias. Evaluating its
+frames with the final network does not supply their sampling energies. With the
+smooth cap, each sampled state also needs the reference
+:math:`G_{\mathrm{ref}}` used with that network.
 
 .. rubric:: Details
 

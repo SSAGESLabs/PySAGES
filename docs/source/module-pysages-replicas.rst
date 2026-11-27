@@ -18,6 +18,10 @@ pysages.replicas
    pysages.replicas.mbar.Reweighting
    pysages.replicas.mbar.pool
 
+For periodic OpenMM simulations, replica exchange requires the same fixed box
+vectors on every replica. A swap transfers particle state and leaves the box
+vectors with the simulation context.
+
 .. rubric:: Example
 
 Two harmonic umbrellas that exchange configurations every 100 steps, followed by an MBAR
