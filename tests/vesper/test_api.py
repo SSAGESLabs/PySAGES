@@ -126,17 +126,18 @@ def test_normalized_snis_trust_is_invariant_to_the_reference_gauge(alphas):
     reference_xi = method.model.apply(method.model.parameters, xi).reshape(-1)
     reference_si = method.model.apply(method.model.parameters, si).reshape(-1)
 
-    def fit(center, shift):
+    def fit(center, shift, *, steps=4, delta=0.5, backtracks=0):
         train, init = build_fullbatch_snis_fitting_function(
             method.model,
             method.optimizer,
-            max_iters=4,
+            max_iters=steps,
             n_replicas=groups,
-            snis_delta_x=0.5,
-            snis_delta_s=0.5,
+            snis_delta_x=delta,
+            snis_delta_s=delta,
             snis_delta_x_hard=1.0,
             snis_delta_s_hard=1.0,
             center_log_weights=center,
+            max_backtracks=backtracks,
         )
         return train(
             xi,
@@ -163,6 +164,16 @@ def test_normalized_snis_trust_is_invariant_to_the_reference_gauge(alphas):
         shifted.diagnostics.max_abs_logw_s,
         atol=2e-6,
     )
+
+    method.optimizer.params = method.optimizer.params._replace(step_size=0.2)
+    old = fit(True, 0.0, steps=1, delta=0.01)
+    guarded = fit(True, 0.0, steps=1, delta=0.01, backtracks=12)
+    rejected = fit(True, 0.0, steps=1, delta=1e-8, backtracks=1)
+    assert int(old.n_steps) == int(guarded.n_steps) == 1
+    assert not numpy.allclose(old.params, guarded.params)
+    assert float(guarded.diagnostics.quantile_abs_logw_s.max()) <= 0.01
+    assert int(rejected.n_steps) == 0
+    numpy.testing.assert_array_equal(rejected.params, method.initial_params)
 
 
 def test_learning_rate_is_used_as_given():

@@ -240,6 +240,11 @@ class SNIS:
         Apply the log-weight bounds to the normalized density ratio in each population and
         replica. This makes the bounds invariant under an additive free-energy shift.
         The default retains the raw log-weight bounds used by existing configurations.
+
+    max_backtracks: int = 0
+        When positive, check each proposed optimizer step against the active overlap bounds.
+        Halve its displacement up to this many times and stop the fit if none of the
+        proposals passes. The default checks only the parameters used to compute the gradient.
     """
 
     delta: Optional[Tuple[Optional[float], Optional[float]]] = (5.0, 5.0)
@@ -248,8 +253,10 @@ class SNIS:
     quantile: Tuple[float, float] = (0.95, 0.95)
     soft_step_scaling: bool = False
     center_log_weights: bool = False
+    max_backtracks: int = 0
 
     def __post_init__(self):
+        _nonnegative_int(self.max_backtracks, "max_backtracks")
         for name in ("delta", "delta_hard", "ess_threshold"):
             pair = getattr(self, name)
             if pair is None:

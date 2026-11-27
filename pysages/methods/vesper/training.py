@@ -6,7 +6,7 @@ import numpy
 from jax import checkpoint, grad
 from jax import numpy as np
 from jax import random, value_and_grad, vmap
-from jax.lax import cond, fori_loop, stop_gradient
+from jax.lax import cond, fori_loop, stop_gradient, while_loop
 from jax.scipy.special import logsumexp
 
 from pysages.ml.utils import pack, unpack
@@ -246,6 +246,7 @@ def build_fullbatch_snis_fitting_function(
     soft_clip_active=False,
     cautious_active=False,
     center_log_weights=False,
+    max_backtracks=0,
 ):
     """Builds the full-batch inner loop of the self-normalized importance-sampling (SNIS) fit.
 
@@ -274,6 +275,8 @@ def build_fullbatch_snis_fitting_function(
         Apply the cautious (descent-aligned) mask to the realized step.
     center_log_weights : bool
         Remove the per-population log mean weight before applying the log-weight bounds.
+    max_backtracks : int
+        If positive, check the proposal and try up to this many halvings of its displacement.
     """
     init_opt, step_fn, get_packed_params, extract_flat_params = build_minibatch(optimizer, model)
 
@@ -533,9 +536,8 @@ def build_fullbatch_snis_fitting_function(
         """Full-batch SNIS inner loop.
 
         This is the VESPER analogue of conservative PPO-style frozen-batch
-        reuse without clipping the estimator itself. Trust-region and ESS
-        checks run before the backward pass; if reuse is no longer safe, the
-        loop stops without sending a no-op update through Adam.
+        reuse without clipping the estimator itself. If the overlap checks
+        reject reuse, the loop stops without updating Adam.
         """
         energy_scale = np.asarray(
             getattr(model, "_energy_scale", getattr(optimizer.loss, "energy_scale", 1.0)),
@@ -735,6 +737,38 @@ def build_fullbatch_snis_fitting_function(
         _soft_clip = bool(soft_clip_active)
         _cautious_active = bool(cautious_active)
 
+        def check_proposal(current, candidate, k_actual):
+            start = get_packed_params(current)
+            displacement = jax.tree_util.tree_map(
+                lambda proposed, old: proposed - old, get_packed_params(candidate), start
+            )
+
+            def evaluate(n):
+                scale = np.exp2(-n.astype(np.float32))
+                params = jax.tree_util.tree_map(
+                    lambda old, delta: old + scale.astype(old.dtype) * delta, start, displacement
+                )
+                _, ess, _, log_w, valid = _compute_snis_forward_terms(
+                    model.apply,
+                    params,
+                    pool_fused,
+                    pw_fused,
+                    G_ref_fused,
+                    rid_fused,
+                    2 * _R,
+                    sign_fused,
+                )
+                diagnostics, inside = _build_diagnostics(ess, log_w, valid, k_actual)
+                finite = np.all(np.where(valid, np.isfinite(log_w), True))
+                return n, params, diagnostics, inside & finite
+
+            _, params, diagnostics, accepted = while_loop(
+                lambda result: (result[0] < max_backtracks) & ~result[3],
+                lambda result: evaluate(result[0] + 1),
+                evaluate(np.int32(0)),
+            )
+            return _rebase_raw_optimizer_state(candidate, params), diagnostics, accepted
+
         def body_fn(local_step, carry):
             opt_st, k_actual, diagnostics, running = carry
 
@@ -807,6 +841,21 @@ def build_fullbatch_snis_fitting_function(
                     else:
                         next_opt_state = cand_opt_state
                     next_count = k_actual + np.asarray(1, dtype=np.int32)
+                    if max_backtracks > 0:
+                        bounded, checked, accepted = check_proposal(
+                            opt_st_inner, next_opt_state, k_actual
+                        )
+                        return cond(
+                            accepted,
+                            lambda _: (
+                                bounded,
+                                next_count,
+                                checked._replace(k_actual=next_count),
+                                np.asarray(True),
+                            ),
+                            lambda _: (opt_st_inner, k_actual, checked, np.asarray(False)),
+                            None,
+                        )
                     next_diag = step_diagnostics._replace(k_actual=next_count)
                     return next_opt_state, next_count, next_diag, np.asarray(True)
 
@@ -869,6 +918,7 @@ def build_single_epoch_trainer(
     soft_clip_active=False,
     cautious_active=False,
     center_log_weights=False,
+    max_backtracks=0,
 ):
     """
     Build a JIT-safe single-replica epoch trainer over fixed device buffers.
@@ -908,6 +958,7 @@ def build_single_epoch_trainer(
             soft_clip_active=bool(soft_clip_active),
             cautious_active=bool(cautious_active),
             center_log_weights=center_log_weights,
+            max_backtracks=max_backtracks,
         )
     else:
         fit_fn, init_opt = build_minibatch_fitting_function(
