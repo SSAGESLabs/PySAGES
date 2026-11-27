@@ -108,6 +108,63 @@ def test_method_pickles(alphas):
     assert isinstance(pickle.dumps(method), bytes)
 
 
+@pytest.mark.parametrize("alphas", [(0.5,), (1.0, 0.5)])
+def test_normalized_snis_trust_is_invariant_to_the_reference_gauge(alphas):
+    import jax.numpy as np
+
+    from pysages.methods.vesper.training import build_fullbatch_snis_fitting_function
+
+    method = make_method(alphas=alphas, snis=SNIS(center_log_weights=True))
+    assert method.snis_center_log_weights
+    rows = 4
+    groups = len(alphas)
+    xi = np.tile(np.linspace(-0.6, 0.6, rows, dtype=np.float32), groups).reshape(-1, 1)
+    si = xi + np.float32(0.4)
+    alpha = np.repeat(np.asarray(alphas, dtype=np.float32), rows)
+    rungs = np.repeat(np.arange(groups, dtype=np.int32), rows)
+    weights = np.tile(np.array([0.25, 0.25, 0.25, 0.0], dtype=np.float32), groups)
+    reference_xi = method.model.apply(method.model.parameters, xi).reshape(-1)
+    reference_si = method.model.apply(method.model.parameters, si).reshape(-1)
+
+    def fit(center, shift):
+        train, init = build_fullbatch_snis_fitting_function(
+            method.model,
+            method.optimizer,
+            max_iters=4,
+            n_replicas=groups,
+            snis_delta_x=0.5,
+            snis_delta_s=0.5,
+            snis_delta_x_hard=1.0,
+            snis_delta_s_hard=1.0,
+            center_log_weights=center,
+        )
+        return train(
+            xi,
+            si,
+            weights,
+            weights,
+            rungs,
+            rungs,
+            1.0 - alpha,
+            -alpha,
+            reference_xi + shift,
+            reference_si + shift,
+            init(method.initial_params),
+            np.ones(4, dtype=np.float32),
+            np.int32(0),
+        )
+
+    assert int(fit(False, 8.0).n_steps) == 0
+    base, shifted = fit(True, 0.0), fit(True, 8.0)
+    assert int(base.n_steps) == int(shifted.n_steps) == 4
+    numpy.testing.assert_allclose(base.params, shifted.params, rtol=1e-5, atol=1e-6)
+    numpy.testing.assert_allclose(
+        base.diagnostics.max_abs_logw_s,
+        shifted.diagnostics.max_abs_logw_s,
+        atol=2e-6,
+    )
+
+
 def test_learning_rate_is_used_as_given():
     method = make_method(training=Training(learning_rate=1.0 / 3e-4, max_iters=4))
     assert method.optimizer.params.step_size == 1.0 / 3e-4

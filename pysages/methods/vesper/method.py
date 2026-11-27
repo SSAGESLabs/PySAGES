@@ -330,6 +330,7 @@ class VESPER(NNSamplingMethod):
         # Self-normalized importance sampling
         self._snis_active = snis is not None
         self.soft_step_scaling = bool(snis.soft_step_scaling) if snis else False
+        self.snis_center_log_weights = bool(snis.center_log_weights) if snis else False
         self.snis_delta_x, self.snis_delta_s = _snis_value(snis.delta if snis else None)
         self.snis_delta_x_hard, self.snis_delta_s_hard = _snis_value(
             snis.delta_hard if snis else None

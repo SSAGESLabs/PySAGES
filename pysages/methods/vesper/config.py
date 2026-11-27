@@ -235,6 +235,11 @@ class SNIS:
         Replaces the binary stop at ``delta`` by a step scaled with ``1 / q**2``, where ``q`` is
         the largest ratio of the weight quantile to ``delta`` (at least one). The stops at
         ``delta_hard`` and ``ess_threshold`` stay binary.
+
+    center_log_weights: bool = False
+        Apply the log-weight bounds to the normalized density ratio in each population and
+        replica. This makes the bounds invariant under an additive free-energy shift.
+        The default retains the raw log-weight bounds used by existing configurations.
     """
 
     delta: Optional[Tuple[Optional[float], Optional[float]]] = (5.0, 5.0)
@@ -242,6 +247,7 @@ class SNIS:
     ess_threshold: Optional[Tuple[Optional[float], Optional[float]]] = (0.2, 0.2)
     quantile: Tuple[float, float] = (0.95, 0.95)
     soft_step_scaling: bool = False
+    center_log_weights: bool = False
 
     def __post_init__(self):
         for name in ("delta", "delta_hard", "ess_threshold"):

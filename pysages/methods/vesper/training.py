@@ -7,6 +7,7 @@ from jax import checkpoint, grad
 from jax import numpy as np
 from jax import random, value_and_grad, vmap
 from jax.lax import cond, fori_loop, stop_gradient
+from jax.scipy.special import logsumexp
 
 from pysages.ml.utils import pack, unpack
 
@@ -244,6 +245,7 @@ def build_fullbatch_snis_fitting_function(
     snis_ess_threshold_s=-1.0,
     soft_clip_active=False,
     cautious_active=False,
+    center_log_weights=False,
 ):
     """Builds the full-batch inner loop of the self-normalized importance-sampling (SNIS) fit.
 
@@ -270,6 +272,8 @@ def build_fullbatch_snis_fitting_function(
         Replace the binary soft-trust stop by 1/q^2 step scaling.
     cautious_active : bool
         Apply the cautious (descent-aligned) mask to the realized step.
+    center_log_weights : bool
+        Remove the per-population log mean weight before applying the log-weight bounds.
     """
     init_opt, step_fn, get_packed_params, extract_flat_params = build_minibatch(optimizer, model)
 
@@ -476,10 +480,15 @@ def build_fullbatch_snis_fitting_function(
             return np.float32(0.0)
 
     def _per_replica_abs_logw_stats(log_w_raw, is_valid, rows_per_replica, quantile_level):
-        abs_logw = np.abs(log_w_raw).reshape(_R, rows_per_replica)
+        log_w = log_w_raw.reshape(_R, rows_per_replica)
         valid_mask = is_valid.reshape(_R, rows_per_replica)
         valid_counts = np.sum(valid_mask.astype(np.int32), axis=1)
         safe_counts = np.maximum(valid_counts, np.asarray(1, dtype=np.int32))
+        if center_log_weights:
+            log_mean = logsumexp(log_w, where=valid_mask, axis=1)
+            log_mean -= np.log(safe_counts.astype(log_w.dtype))
+            log_w = log_w - np.where(valid_counts > 0, log_mean, 0)[:, None]
+        abs_logw = np.abs(log_w)
         sorted_abs = np.sort(
             np.where(valid_mask, abs_logw, np.asarray(np.inf, dtype=abs_logw.dtype)),
             axis=1,
@@ -859,6 +868,7 @@ def build_single_epoch_trainer(
     alpha=0.0,
     soft_clip_active=False,
     cautious_active=False,
+    center_log_weights=False,
 ):
     """
     Build a JIT-safe single-replica epoch trainer over fixed device buffers.
@@ -897,6 +907,7 @@ def build_single_epoch_trainer(
             snis_ess_threshold_s=float(snis_ess_threshold_s),
             soft_clip_active=bool(soft_clip_active),
             cautious_active=bool(cautious_active),
+            center_log_weights=center_log_weights,
         )
     else:
         fit_fn, init_opt = build_minibatch_fitting_function(

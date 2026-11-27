@@ -592,6 +592,7 @@ def build_fused_single_kernel(method):
         alpha=float(method.alphas[0]),
         soft_clip_active=bool(method.soft_step_scaling),
         cautious_active=bool(method.cautious_mask),
+        center_log_weights=getattr(method, "snis_center_log_weights", False),
     )
 
     _keep_si = int(method._si_training_count)
@@ -776,6 +777,7 @@ def build_epoch_kernel(method):
             snis_ess_threshold_s=float(method.snis_ess_threshold_s),
             soft_clip_active=bool(method.soft_step_scaling),
             cautious_active=bool(method.cautious_mask),
+            center_log_weights=getattr(method, "snis_center_log_weights", False),
         )
     else:
         _minibatch_fit, _fit_init_opt = build_minibatch_fitting_function(
