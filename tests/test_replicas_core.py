@@ -90,6 +90,23 @@ def test_swap_through_copies_exchanges(order):
     assert [int(c.sampler.snapshot.counter[0]) for c in replicas.contexts] == [7, 3]
 
 
+def test_openmm_swap_exchanges_only_native_particle_state():
+    contexts = _fake_pair()
+    states = [(1, 3), (2, 4)]
+    for index, context in enumerate(contexts):
+        sampler = context.sampler
+        context.backend_name = "openmm"
+        sampler.take_exchange_state = lambda i=index: states[i]
+        sampler.restore_exchange_state = lambda state, i=index: states.__setitem__(i, state)
+
+    replicas = ReplicaSet(contexts)
+    replicas.swap(0, 1)
+
+    assert states == [(2, 4), (1, 3)]
+    assert _positions(replicas) == [1.0, 2.0]
+    assert [int(c.sampler.snapshot.counter[0]) for c in replicas.contexts] == [3, 7]
+
+
 def test_snapshots_are_copies():
     replicas = ReplicaSet(_fake_pair())
     snaps = replicas.snapshots()

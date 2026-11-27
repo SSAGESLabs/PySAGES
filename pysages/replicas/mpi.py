@@ -137,11 +137,14 @@ class MPIReplicaSet(ReplicaSet):
             sent = _to_host((sampler.context_state, sampler.snapshot))
             received = self.comm.sendrecv(sent, dest=other, source=other)
             sampler.context_state, sampler.snapshot = _to_device(received)
+        elif local[mine].backend_name == "openmm":
+            received = self.comm.sendrecv(sampler.take_exchange_state(), dest=other, source=other)
+            sampler.restore_exchange_state(received)
         else:
             received = self.comm.sendrecv(
                 _to_host(sampler.take_snapshot()), dest=other, source=other
             )
-            # The OpenMM restore writes through DLPack views, which need jax arrays, not host copies.
+            # Snapshot restore uses backend views of device arrays.
             sampler.restore(_to_device(received))
 
     def gather(self, local_values) -> list:

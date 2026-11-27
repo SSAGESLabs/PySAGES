@@ -225,6 +225,11 @@ def _swap_configurations(ctx_i, ctx_j):
         si.context_state, sj.context_state = sj.context_state, si.context_state
         si.snapshot, sj.snapshot = sj.snapshot, si.snapshot
         return
+    if ctx_i.backend_name == "openmm" and ctx_j.backend_name == "openmm":
+        state_i, state_j = si.take_exchange_state(), sj.take_exchange_state()
+        si.restore_exchange_state(state_j)
+        sj.restore_exchange_state(state_i)
+        return
     # Some backends expose live views of engine buffers as `snapshot` and `restore` writes through
     # them, so both snapshots are copied before either replica is restored.
     snap_i, snap_j = si.take_snapshot(), sj.take_snapshot()

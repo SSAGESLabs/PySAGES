@@ -102,6 +102,22 @@ class Sampler:
     def take_snapshot(self):
         return copy(self.snapshot)
 
+    def take_exchange_state(self):
+        """Read positions and velocities in OpenMM's particle order."""
+        state = self.context.getState(getPositions=True, getVelocities=True)
+        return (
+            state.getPositions(asNumpy=True).value_in_unit(unit.nanometer),
+            state.getVelocities(asNumpy=True).value_in_unit(unit.nanometer / unit.picosecond),
+        )
+
+    def restore_exchange_state(self, state):
+        """Replace the particle state while retaining the receiving integrator."""
+        positions, velocities = state
+        # The native setters maintain atom order, periodic offsets and the
+        # mixed-precision coordinate correction that the raw buffers omit.
+        self.context.setPositions(unit.Quantity(positions, unit.nanometer))
+        self.context.setVelocities(unit.Quantity(velocities, unit.nanometer / unit.picosecond))
+
     def _take_snapshot(self):
         context = self.context
         context_view = self.view
