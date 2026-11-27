@@ -18,3 +18,4 @@ This documentation and software are under development. The API and implementatio
 
    module-pysages-methods
    module-pysages-colvars
+   module-pysages-replicas

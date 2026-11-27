@@ -35,7 +35,7 @@ def copy(t: tuple, *args):  # noqa: F811 # pylint: disable=C0116,E0102
 
 
 @dispatch
-def copy(x: JaxArray):  # noqa: F811 # pylint: disable=C0116,E0102
+def copy(x: Union[JaxArray, numpy.ndarray]):  # noqa: F811 # pylint: disable=C0116,E0102
     return x.copy()
 
 

@@ -59,7 +59,7 @@ _set_cuda_visible_devices()
 _config_jax()
 
 # pylint: disable=C0413
-from . import backends, colvars, methods
+from . import backends, colvars, methods, replicas
 from ._version import version as __version__
 from ._version import version_tuple as __version_tuple__
 from .backends import supported_backends

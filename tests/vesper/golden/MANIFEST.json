@@ -1,0 +1,475 @@
+{
+  "configs": [
+    "adp",
+    "adp_nosnis",
+    "atp3",
+    "atp6",
+    "atp6_clip",
+    "chignolin_lre",
+    "chignolin_lre_clip",
+    "ladder_perwalker"
+  ],
+  "files": {
+    "adp.npz": "99d26d4f55f53717b2bcf5adc3152dd4933e27b945a6030c6062388dc080edc7",
+    "adp_nosnis.npz": "cfd105ba46d7ed377450515e3a6b028b115fbf556a11955608f4b4c8b38ab526",
+    "atp3.npz": "7d712f5e837b3e346e1f6ec7ead838d1a7af9f08cb24054f545b30940bdfee3d",
+    "atp6.npz": "e1ecdf34d3f01875d754fff1d7cfd0d7fa1a49f40a75ab204a7b555bbcb234bd",
+    "atp6_clip.npz": "c915c568ee9214f6c6825584848627e09da388d1e206cbc03911a9f47037b635",
+    "chignolin_lre.npz": "5373fbb4ac4ff118905739d9577a0175becc05dd82bc2d78af33949f02d7b462",
+    "chignolin_lre_clip.npz": "bdfd28c7f8d5d5b5367c9ad6182ee92472936edf7a15f24f35167dd0520dbc29",
+    "ladder_perwalker.npz": "521771494ebd8ec1ada2670276aebe8e3402295ef12bd838c918daf218714140"
+  },
+  "jax": "0.5.1",
+  "jaxlib": "0.5.1",
+  "numpy": "1.26.4",
+  "platform": "cpu",
+  "python": "3.11.15",
+  "source": {
+    "combined_sha256": "19c2b91b022bb9a6dd23ead777b86f144cdc844b8a0c1b0560ca5f66e20f6804",
+    "package": "vesper_v46"
+  },
+  "summaries": {
+    "adp": {
+      "diagnostics": {
+        "clip": null
+      },
+      "fit_steps": [
+        55,
+        80,
+        80
+      ],
+      "loss_finite_each_epoch": [
+        true,
+        true,
+        true
+      ],
+      "loss_history_last": [
+        -3.9110169410705566,
+        -2.5803158283233643,
+        -4.9057440757751465
+      ],
+      "max_abs_bias": 78.50593585152552,
+      "snis_finite_rows": 3,
+      "snis_nonzero": true,
+      "steps": 75,
+      "xi_span": 2.5636015754446118
+    },
+    "adp_nosnis": {
+      "diagnostics": {
+        "clip": null
+      },
+      "fit_steps": [
+        25,
+        25,
+        25
+      ],
+      "loss_finite_each_epoch": [
+        true,
+        true,
+        true
+      ],
+      "loss_history_last": [
+        0.3737996518611908,
+        -4.4041290283203125,
+        -1.4255822896957397
+      ],
+      "max_abs_bias": 58.32671032080117,
+      "snis_finite_rows": 3,
+      "snis_nonzero": true,
+      "steps": 75,
+      "xi_span": 2.5636015754446118
+    },
+    "atp3": {
+      "diagnostics": {
+        "clip": {
+          "clipped": 0,
+          "evaluations": 4875,
+          "steps_with_clip": 0
+        }
+      },
+      "fit_steps": [
+        29,
+        80,
+        80
+      ],
+      "loss_finite_each_epoch": [
+        true,
+        true,
+        true
+      ],
+      "loss_history_last": [
+        -2.7323741912841797,
+        -11.304960250854492,
+        -7.042151927947998
+      ],
+      "max_abs_bias": 98.73252385905043,
+      "snis_finite_rows": 3,
+      "snis_nonzero": true,
+      "steps": 75,
+      "xi_span": 6.122721520014906
+    },
+    "atp6": {
+      "diagnostics": {
+        "clip": {
+          "clipped": 0,
+          "evaluations": 4875,
+          "steps_with_clip": 0
+        }
+      },
+      "fit_steps": [
+        62,
+        28,
+        80
+      ],
+      "loss_finite_each_epoch": [
+        true,
+        true,
+        true
+      ],
+      "loss_history_last": [
+        -6.064359664916992,
+        -13.304553031921387,
+        -17.057233810424805
+      ],
+      "max_abs_bias": 46.2132696571747,
+      "snis_finite_rows": 3,
+      "snis_nonzero": true,
+      "steps": 75,
+      "xi_span": 6.209163982285572
+    },
+    "atp6_clip": {
+      "diagnostics": {
+        "clip": {
+          "clipped": 3316,
+          "evaluations": 4875,
+          "steps_with_clip": 75
+        }
+      },
+      "fit_steps": [
+        62,
+        28,
+        80
+      ],
+      "loss_finite_each_epoch": [
+        true,
+        true,
+        true
+      ],
+      "loss_history_last": [
+        -6.064359664916992,
+        -13.527915954589844,
+        -17.006629943847656
+      ],
+      "max_abs_bias": 55.82452050544068,
+      "snis_finite_rows": 3,
+      "snis_nonzero": true,
+      "steps": 75,
+      "xi_span": 6.240281962104339
+    },
+    "chignolin_lre": {
+      "diagnostics": {
+        "clip": {
+          "clipped": 0,
+          "evaluations": 9900,
+          "steps_with_clip": 0
+        }
+      },
+      "fit_steps": [
+        32.0,
+        32.0,
+        32.0
+      ],
+      "loss_finite_each_epoch": [
+        true,
+        true,
+        true
+      ],
+      "loss_per_epoch": [
+        0.7284927701938537,
+        0.7505538330816757,
+        1.094756024537272
+      ],
+      "pw_changed_replicas_per_epoch": [
+        0,
+        0,
+        0
+      ],
+      "replicas": 4,
+      "si_pairs_per_epoch": [
+        [
+          [
+            0,
+            1
+          ],
+          [
+            2,
+            3
+          ],
+          [
+            1,
+            2
+          ]
+        ],
+        [
+          [
+            0,
+            1
+          ],
+          [
+            2,
+            3
+          ],
+          [
+            1,
+            2
+          ]
+        ],
+        [
+          [
+            2,
+            3
+          ],
+          [
+            1,
+            2
+          ]
+        ]
+      ],
+      "snis_stat_columns_nonzero": true,
+      "steps_per_replica": 75,
+      "xi_pairs_per_epoch": [
+        [
+          [
+            0,
+            1
+          ],
+          [
+            2,
+            3
+          ],
+          [
+            1,
+            2
+          ]
+        ],
+        [
+          [
+            0,
+            1
+          ],
+          [
+            2,
+            3
+          ],
+          [
+            1,
+            2
+          ]
+        ],
+        [
+          [
+            0,
+            1
+          ],
+          [
+            2,
+            3
+          ],
+          [
+            1,
+            2
+          ]
+        ]
+      ],
+      "xi_span": 6.2394946179143425
+    },
+    "chignolin_lre_clip": {
+      "diagnostics": {
+        "clip": {
+          "clipped": 6458,
+          "evaluations": 9900,
+          "steps_with_clip": 300
+        }
+      },
+      "fit_steps": [
+        32.0,
+        32.0,
+        32.0
+      ],
+      "loss_finite_each_epoch": [
+        true,
+        true,
+        true
+      ],
+      "loss_per_epoch": [
+        0.6993708174042519,
+        0.7181676069054532,
+        1.0827400843822232
+      ],
+      "pw_changed_replicas_per_epoch": [
+        0,
+        0,
+        0
+      ],
+      "replicas": 4,
+      "si_pairs_per_epoch": [
+        [
+          [
+            0,
+            1
+          ],
+          [
+            2,
+            3
+          ],
+          [
+            1,
+            2
+          ]
+        ],
+        [
+          [
+            0,
+            1
+          ],
+          [
+            2,
+            3
+          ],
+          [
+            1,
+            2
+          ]
+        ],
+        [
+          [
+            2,
+            3
+          ],
+          [
+            1,
+            2
+          ]
+        ]
+      ],
+      "snis_stat_columns_nonzero": true,
+      "steps_per_replica": 75,
+      "xi_pairs_per_epoch": [
+        [
+          [
+            0,
+            1
+          ],
+          [
+            2,
+            3
+          ],
+          [
+            1,
+            2
+          ]
+        ],
+        [
+          [
+            0,
+            1
+          ],
+          [
+            2,
+            3
+          ],
+          [
+            1,
+            2
+          ]
+        ],
+        [
+          [
+            0,
+            1
+          ],
+          [
+            2,
+            3
+          ],
+          [
+            1,
+            2
+          ]
+        ]
+      ],
+      "xi_span": 6.222932942973737
+    },
+    "ladder_perwalker": {
+      "diagnostics": {
+        "clip": {
+          "clipped": 0,
+          "evaluations": 7425,
+          "steps_with_clip": 0
+        }
+      },
+      "fit_steps": [
+        24.0,
+        24.0,
+        24.0
+      ],
+      "loss_finite_each_epoch": [
+        true,
+        true,
+        true
+      ],
+      "loss_per_epoch": [
+        0.6845261060514787,
+        1.0151607902638373,
+        0.7899804535440427
+      ],
+      "pw_changed_replicas_per_epoch": [
+        3,
+        3,
+        3
+      ],
+      "replicas": 3,
+      "si_pairs_per_epoch": [
+        [],
+        [],
+        []
+      ],
+      "snis_stat_columns_nonzero": true,
+      "steps_per_replica": 75,
+      "xi_pairs_per_epoch": [
+        [
+          [
+            0,
+            1
+          ],
+          [
+            1,
+            2
+          ]
+        ],
+        [
+          [
+            0,
+            1
+          ],
+          [
+            1,
+            2
+          ]
+        ],
+        [
+          [
+            0,
+            1
+          ],
+          [
+            1,
+            2
+          ]
+        ]
+      ],
+      "xi_span": 6.223614699372388
+    }
+  },
+  "x64": true
+}

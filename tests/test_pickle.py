@@ -10,6 +10,7 @@ import test_simulations.abf as abf_example
 import pysages
 import pysages.colvars
 import pysages.methods
+import pysages.methods.vesper
 from pysages.backends.snapshot import Box
 from pysages.serialization import CompatUnpickler
 
@@ -102,6 +103,17 @@ METHODS_ARGS = {
     "SerialExecutor": {},
     "CVRestraints": {"lower": (-pi, -pi), "upper": (pi, pi), "kl": (0.0, 1.0), "ku": (1.0, 0.0)},
     "Bias": {"cvs": [pysages.colvars.Component([0], 0)], "center": 0.7},
+    "VESPER": {
+        "cvs": [pysages.colvars.Component([0], 0)],
+        "grid": pysages.Grid(lower=(-pi), upper=(pi), shape=(8), periodic=True),
+        "topology": (8,),
+        "kT": 1.0,
+        "alphas": [0.5],
+        "steps_per_epoch": 4,
+        "epochs": 2,
+        "walkers": pysages.methods.vesper.AuxiliaryWalkers(n=4, friction=10.0, timestep=0.01),
+        "periodic_axes": (True,),
+    },
     "SplineString": {
         "cvs": [pysages.colvars.Component([0], 0)],
         "ksprings": 15.0,

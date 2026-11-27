@@ -20,7 +20,7 @@ if modifications have been made to the saved data structures.
 import dill as pickle
 
 from pysages.backends.snapshot import Box, Snapshot
-from pysages.methods import Metadynamics
+from pysages.methods import VESPER, Metadynamics
 from pysages.methods.core import GriddedSamplingMethod, Result
 from pysages.typing import Callable
 from pysages.utils import dispatch, identity
@@ -106,6 +106,12 @@ def _ncalls_estimator(_: Metadynamics) -> Callable:
         return state._replace(ncalls=ncalls)
 
     return update
+
+
+@dispatch
+def _ncalls_estimator(_: VESPER) -> Callable:
+    # VESPER counts its calls in `state.ncalls` (it keeps no histogram)
+    return identity
 
 
 @dispatch

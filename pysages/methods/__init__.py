@@ -81,3 +81,4 @@ from .utils import (
     SerialExecutor,
     methods_dispatch,
 )
+from .vesper import VESPER
