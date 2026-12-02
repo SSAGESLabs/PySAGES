@@ -115,6 +115,15 @@ class Training:
     learning_rate: float = 1e-4
         Step size of the optimizer.
 
+    lr_decay_t0: Optional[float] = None
+        Time scale of the decaying step size
+        ``learning_rate * (1 + k / lr_decay_t0) ** -lr_decay_power``, where ``k`` is the global
+        count of committed fit steps (it persists in checkpoints).
+        ``None`` keeps the step size constant. Requires ``damp_lambda = 1``.
+
+    lr_decay_power: float = 1.0
+        Exponent of the decaying step size. Only used with ``lr_decay_t0``.
+
     max_iters: int = 100
         Number of optimizer steps per epoch.
 
@@ -168,6 +177,8 @@ class Training:
 
     optimizer: str = "adamw"
     learning_rate: float = 1e-4
+    lr_decay_t0: Optional[float] = None
+    lr_decay_power: float = 1.0
     max_iters: int = 100
     l2_reg: float = 0.0
     grad_clip_norm: Optional[float] = None
@@ -188,6 +199,12 @@ class Training:
         if self.optimizer not in OPTIMIZERS:
             raise ValueError(f"optimizer must be one of {OPTIMIZERS}, got {self.optimizer!r}")
         _positive(self.learning_rate, "learning_rate")
+        if self.lr_decay_t0 is not None:
+            _positive(self.lr_decay_t0, "lr_decay_t0")
+            if self.damp_lambda != 1.0:
+                raise ValueError("lr_decay_t0 needs damp_lambda = 1 (persistent moments)")
+        if self.lr_decay_power < 0:
+            raise ValueError(f"lr_decay_power must be non-negative, got {self.lr_decay_power!r}")
         _positive_int(self.max_iters, "max_iters")
         if self.l2_reg < 0:
             raise ValueError(f"l2_reg must be non-negative, got {self.l2_reg!r}")

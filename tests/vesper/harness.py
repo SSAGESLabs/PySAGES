@@ -127,6 +127,8 @@ def translate_kwargs(old, package, cvs, grid, restraints):
     training = config.Training(
         optimizer=str(o["optimizer_type"]).lower(),
         learning_rate=1.0 / o["gamma_theta"],
+        lr_decay_t0=o.get("lr_decay_t0"),
+        lr_decay_power=o.get("lr_decay_power", 1.0),
         max_iters=o["max_iters"],
         l2_reg=o["l2_reg"],
         grad_clip_norm=o["optimizer_grad_clip_norm"],

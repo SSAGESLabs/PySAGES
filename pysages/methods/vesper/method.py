@@ -427,6 +427,8 @@ class VESPER(NNSamplingMethod):
             training.l2_reg,
             training.max_iters,
             training.grad_clip_norm,
+            training.lr_decay_t0,
+            training.lr_decay_power,
         )
         self.optimizer_damp_lambda = float(training.damp_lambda)
         walkers = self.walkers

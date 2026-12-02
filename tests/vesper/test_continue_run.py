@@ -176,3 +176,120 @@ def test_refuses_changes_of_the_run_state_shape():
         method.with_training(dict(learning_rate=1e-3))
     with pytest.raises(TypeError):
         continue_run(Result(object(), [], None, []), Training())
+
+
+# ---------------------------------------------------------------------------
+# Decaying step size: lr_k = learning_rate * (1 + k / lr_decay_t0) ** -lr_decay_power, with k the
+# global count of committed fit steps (``optimizer_global_step``), kept with the moments.
+# ---------------------------------------------------------------------------
+
+DECAY = dict(lr_decay_t0=40.0, lr_decay_power=0.5)
+
+
+def test_decay_schedule_matches_the_formula():
+    from pysages.methods.vesper.optimizers import adamw, build_optimizer, lr_schedule
+
+    lr, t0, power = 3e-4, 40.0, 0.5
+    schedule = lr_schedule(lr, t0, power)
+    for k in (0, 1, 40, 160, 20000, 10**6):
+        expected = numpy.float32(lr) * numpy.float32((1.0 + k / t0) ** -power)
+        assert numpy.isclose(float(schedule(k)), expected, rtol=1e-6, atol=0), k
+    assert float(schedule(0)) == pytest.approx(lr, rel=1e-6)
+    assert float(schedule(t0)) == pytest.approx(lr * 2.0**-power, rel=1e-6)
+    assert lr_schedule(lr) == lr  # absent keys: the constant float, as before
+    # the optimizer applies it: with zero gradient only the weight decay moves the parameters
+    init, update, get_params = adamw(schedule, weight_decay=0.5)
+    x0 = numpy.ones(3, dtype=numpy.float32)
+    for k in (0, 40, 500):
+        x = get_params(update(k, numpy.zeros(3, dtype=numpy.float32), init(x0)))
+        assert numpy.allclose(x, x0 * (1.0 - float(schedule(k)) * 0.5), rtol=1e-6), k
+    built = build_optimizer("adamw", None, lr, 0.0, 10, None, t0, power)
+    assert float(built.params.step_size(40)) == pytest.approx(lr * 2.0**-power, rel=1e-6)
+    assert build_optimizer("adamw", None, lr, 0.0, 10, None).params.step_size == lr
+
+
+def test_decay_needs_persistent_moments():
+    with pytest.raises(ValueError, match="damp_lambda"):
+        Training(lr_decay_t0=10.0, damp_lambda=0.0)
+    with pytest.raises(ValueError, match="lr_decay_t0"):
+        Training(lr_decay_t0=0.0, damp_lambda=1.0)
+    assert Training().lr_decay_t0 is None
+
+
+def _ladder_decay(epochs, **extra):
+    fixed = dict(
+        re_acceptance="logged",
+        averaging_mode="running",
+        averaging_start_epoch=0,
+        optimizer_damp_lambda=1.0,
+        **DECAY,
+    )
+    fixed.update(extra)
+    return _cfg("ladder_perwalker", epochs, **fixed)
+
+
+def test_decay_split_ladder_run_equals_the_uninterrupted_run():
+    # N epochs, restart, M epochs against N + M epochs in a row: parameters, moments, keys,
+    # averaging state and exchange state are compared bitwise by ``continuation_mismatches``.
+    cfg_s = _ladder_decay(3)
+    straight_method = harness.build_method(replicas, cfg_s)
+    straight = harness.run_multi(straight_method, cfg_s)
+    cfg1 = _ladder_decay(2)
+    mds = {}
+    first = harness.run_multi(harness.build_method(replicas, cfg1), cfg1, mds=mds)
+    r1 = first["__result__"]
+    continued = continue_run(r1, r1.method.training, epochs=1)
+    method = continued.method
+    second = harness.run_multi(method, _ladder_decay(1), mds=mds, previous=continued)
+    bad = harness.continuation_mismatches(straight, first, second, 2, SPE, straight_method, method)
+    assert not bad, bad
+    assert method.optimizer_global_step == straight_method.optimizer_global_step > 0
+    assert method.averaging_count == straight_method.averaging_count == 3
+    # the decay is in force: the constant step size gives other parameters
+    cfg_c = _ladder_decay(3, lr_decay_t0=None)
+    const = harness.run_multi(harness.build_method(replicas, cfg_c), cfg_c)
+    assert not numpy.array_equal(
+        numpy.asarray(const["__result__"].method.initial_params),
+        numpy.asarray(straight_method.initial_params),
+    )
+
+
+def test_decay_state_is_the_same_right_after_a_restart():
+    from pysages.methods.vesper.optimizers import lr_schedule
+
+    cfg = _ladder_decay(2)
+    method = harness.build_method(replicas, cfg)
+    result = harness.run_multi(method, cfg)["__result__"]
+    method = result.method
+    clone = dill.loads(dill.dumps(result.method))
+    k = method.optimizer_global_step
+    assert k > 0 and clone.optimizer_global_step == k
+    expected = lr_schedule(
+        method.training.learning_rate, DECAY["lr_decay_t0"], DECAY["lr_decay_power"]
+    )
+    for m in (method, clone):
+        assert float(m.optimizer.params.step_size(m.optimizer_global_step)) == pytest.approx(
+            float(expected(k)), rel=1e-7
+        )
+    assert float(clone.optimizer.params.step_size(k)) == float(method.optimizer.params.step_size(k))
+    assert _leaves(clone.optimizer_state) == _leaves(method.optimizer_state)  # Adam moments
+    assert _leaves(clone.initial_params) == _leaves(method.initial_params)  # deployed
+    assert _leaves(clone.key) == _leaves(method.key)  # RNG
+    assert clone.averaging_count == method.averaging_count == 2  # averaging accumulator
+    assert float(numpy.abs(numpy.asarray(clone.optimizer_state.packed_state[0][1])).max()) > 0
+
+
+def test_decay_split_single_replica_run_equals_the_uninterrupted_run():
+    kw = dict(optimizer_damp_lambda=1.0, **DECAY)
+    straight_driver = SingleRun()
+    straight = straight_driver(harness.build_method(replicas, _cfg("adp", 4, **kw)))
+    driver = SingleRun()
+    first = driver(harness.build_method(replicas, _cfg("adp", 2, **kw)))
+    second = driver(continue_run(first, first.method.training))
+    ref, got = _leaves(straight.states[0]), _leaves(second.states[0])
+    histories = ("loss_history", "fit_steps_history", "snis_diagnostics_history")
+    for key in ref:
+        if not any(key.endswith(name) for name in histories):
+            assert ref[key] == got[key], key
+    k = int(numpy.asarray(second.states[0].optimizer_global_step))
+    assert k == int(numpy.asarray(straight.states[0].optimizer_global_step)) > 0

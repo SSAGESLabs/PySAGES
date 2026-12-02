@@ -198,15 +198,44 @@ def build_minibatch(optimizer: JaxOptimizer, model):  # noqa: F811
     return init_opt, step_fn, get_packed_params, extract_flat_params
 
 
-def build_optimizer(name, loss, learning_rate, l2_reg, max_iters, grad_clip_norm):
+def lr_schedule(learning_rate, decay_t0=None, decay_power=1.0):
+    """
+    Step size as a function of the global fit step ``k``:
+    ``learning_rate * (1 + k / decay_t0) ** (-decay_power)``.
+
+    Without ``decay_t0`` the plain ``learning_rate`` is returned, so the optimizer is the
+    unscheduled one. ``k`` is the global count of committed fit steps, which the run state keeps
+    in ``optimizer_global_step`` and the checkpoints store with it.
+    """
+    if decay_t0 is None:
+        return learning_rate
+    lr, t0, power = float(learning_rate), float(decay_t0), float(decay_power)
+
+    def schedule(k):
+        return lr * (1.0 + np.asarray(k, np.float32) / t0) ** (-power)
+
+    return schedule
+
+
+def build_optimizer(
+    name,
+    loss,
+    learning_rate,
+    l2_reg,
+    max_iters,
+    grad_clip_norm,
+    lr_decay_t0=None,
+    lr_decay_power=1.0,
+):
     """
     Builds the :class:`JaxOptimizer` that fits the network, for ``name`` in ``"adamw"`` or
-    ``"adam"``.
+    ``"adam"``. ``lr_decay_t0`` and ``lr_decay_power`` set the decaying step size of
+    :func:`lr_schedule`.
     """
     constructor, tol = (adamw, 1e-6) if name == "adamw" else (jopt.adam, 1e-5)
     optimizer = JaxOptimizer(
         constructor,
-        JaxOptimizerParams(step_size=learning_rate),
+        JaxOptimizerParams(step_size=lr_schedule(learning_rate, lr_decay_t0, lr_decay_power)),
         loss=loss,
         tol=tol,
         reg=L2Regularization(l2_reg),
