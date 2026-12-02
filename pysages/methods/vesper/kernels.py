@@ -20,6 +20,7 @@ from jax.lax import scan
 
 from pysages.methods.restraints import apply_restraints
 from pysages.ml.utils import pack, unpack
+from pysages.typing import NamedTuple
 
 from .objectives import L2Regularization, build_objective_function
 from .optimizers import _rebase_raw_optimizer_state
@@ -40,6 +41,25 @@ from .training import (
 # Multipliers of the (VESPER, mean-gradient, ISM, Sobolev) terms of the loss; the objective takes
 # them as an input, and they are constant.
 UNIT_REGULARIZER_SCALES = (1.0, 1.0, 1.0, 1.0)
+_WALKER_DTYPES = {"float32": np.float32, "float64": np.float64}
+
+
+class _PosView(NamedTuple):
+    positions: object
+    indices: object
+
+
+def _cast_floating_tree(tree, dtype):
+    if dtype is None:
+        return tree
+    return jax.tree_util.tree_map(
+        lambda a: (
+            np.asarray(a, dtype=dtype)
+            if hasattr(a, "dtype") and np.issubdtype(a.dtype, np.floating)
+            else a
+        ),
+        tree,
+    )
 
 
 def build_replica_step_kernel(
@@ -67,6 +87,8 @@ def build_replica_step_kernel(
     force_clip_target="both",
     walker_metropolis=False,
     walker_independence=None,
+    walker_dtype=None,
+    has_physical_bias=True,
 ):
     """
     Builds the per-replica step kernel.
@@ -100,6 +122,12 @@ def build_replica_step_kernel(
         )
     _clip_rows = force_clip_target
     _metropolis = bool(walker_metropolis)
+    if walker_dtype is not None and walker_dtype not in _WALKER_DTYPES:
+        raise ValueError(
+            f"walker_dtype must be None, 'float32' or 'float64', got {walker_dtype!r}"
+        )
+    _walker_dtype = _WALKER_DTYPES[walker_dtype] if walker_dtype is not None else None
+    _has_physical_bias = bool(has_physical_bias)
     _force_clip_kT = force_clip_kT
     _bias_cap_kT = None if bias_cap_kT is None else float(bias_cap_kT)
 
@@ -131,21 +159,16 @@ def build_replica_step_kernel(
 
     @jit
     def wrap_pbc(particles, periodic_mask):
-        lo = (
-            period_lo.reshape((1,) * (particles.ndim - 1) + (-1,))
-            if particles.ndim > 1
-            else period_lo
-        )
-        size = (
-            period_size.reshape((1,) * (particles.ndim - 1) + (-1,))
-            if particles.ndim > 1
-            else period_size
-        )
+        lo = period_lo.astype(particles.dtype)
+        size = period_size.astype(particles.dtype)
+        if particles.ndim > 1:
+            lo = lo.reshape((1,) * (particles.ndim - 1) + (-1,))
+            size = size.reshape((1,) * (particles.ndim - 1) + (-1,))
         mask = periodic_mask.astype(particles.dtype)
         if particles.ndim > 1:
             mask = mask.reshape((1,) * (particles.ndim - 1) + (-1,))
         wrapped = lo + (particles - lo) % size
-        return wrapped * mask + particles * (1.0 - mask)
+        return wrapped * mask + particles * (np.asarray(1.0, dtype=particles.dtype) - mask)
 
     _alpha = float(alpha)
     _kT = float(kT)
@@ -176,13 +199,13 @@ def build_replica_step_kernel(
             forces = forces * scale
         return forces
 
-    def cv_forces(params_packed, std, pts, g_ref=None):
+    def cv_forces(params_packed, std, pts, g_ref=None, has_physical_row=True):
         """Deployed forces on a stack of CV points: gradient of the network, then clip or cap."""
         if _bias_cap_kT is None:
             raw_forces = batched_force_packed(params_packed, pts)
         else:
             raw_forces = batched_force_capped(params_packed, g_ref, pts)
-        return scale_forces(raw_forces, std)
+        return scale_forces(raw_forces, std, has_physical_row)
 
     def energy_and_forces(params_packed, std, pts, g_ref, has_physical_row):
         if _bias_cap_kT is None:
@@ -202,9 +225,9 @@ def build_replica_step_kernel(
 
     def periodic_delta(d):
         mask = _periodic_mask.astype(d.dtype).reshape(1, -1)
-        size = period_size.reshape(1, -1)
+        size = period_size.astype(d.dtype).reshape(1, -1)
         wrapped = d - size * np.round(d / size)
-        return wrapped * mask + d * (1.0 - mask)
+        return wrapped * mask + d * (np.asarray(1.0, dtype=d.dtype) - mask)
 
     proposal_var = 2 * _dt_si * _kT / _gamma_si if _metropolis else None
     periodic_lengths = [
@@ -219,13 +242,14 @@ def build_replica_step_kernel(
             raise ValueError("The walker proposal is too broad for the wrapped Gaussian evaluator")
     _image_shifts = numpy.arange(-images_per_side, images_per_side + 1, dtype=numpy.float64)
 
-    def restraint_energy(pts):
-        if si_restraints is None:
+    def restraint_energy(pts, restraints=si_restraints):
+        if restraints is None:
             return np.zeros(pts.shape[0], dtype=pts.dtype)
-        lo, hi, kl, kh = si_restraints
-        below = np.where(pts < lo, pts - lo, 0)
-        above = np.where(pts > hi, pts - hi, 0)
-        return 0.5 * np.sum(kl * below**2 + kh * above**2, axis=1)
+        lo, hi, kl, kh = (np.asarray(a, dtype=pts.dtype) for a in restraints)
+        zero = np.asarray(0.0, dtype=pts.dtype)
+        below = np.where(pts < lo, pts - lo, zero)
+        above = np.where(pts > hi, pts - hi, zero)
+        return np.asarray(0.5, dtype=pts.dtype) * np.sum(kl * below**2 + kh * above**2, axis=1)
 
     def log_wrapped_gaussian(r, var):
         """
@@ -235,14 +259,32 @@ def build_replica_step_kernel(
         image contributes at most exp(-40) relative to the nearest. Other axes use a plain
         Gaussian.
         """
+        inv_2var = np.asarray(0.5 / var, dtype=r.dtype)
         if not periodic_lengths:
-            return -np.sum(r**2, axis=1) / (2.0 * var)
+            return -np.sum(r**2, axis=1) * inv_2var
         r = periodic_delta(r)
         mask = _periodic_mask.reshape(1, -1)
-        shifts = (period_size.reshape(-1, 1) * _image_shifts.reshape(1, -1)).astype(r.dtype)
-        images = -((r[..., None] + shifts[None]) ** 2) / (2.0 * var)
-        wrapped = jax.nn.logsumexp(images, axis=-1)
-        return np.sum(np.where(mask, wrapped, -(r**2) / (2.0 * var)), axis=1)
+        if images_per_side == 1:
+            size = period_size.astype(r.dtype).reshape(1, -1)
+            wrapped = np.logaddexp(
+                np.logaddexp(-((r - size) ** 2) * inv_2var, -(r**2) * inv_2var),
+                -((r + size) ** 2) * inv_2var,
+            )
+        else:
+            shifts = (period_size.reshape(-1, 1) * _image_shifts.reshape(1, -1)).astype(r.dtype)
+            images = -((r[..., None] + shifts[None]) ** 2) * inv_2var
+            wrapped = jax.nn.logsumexp(images, axis=-1)
+        return np.sum(np.where(mask, wrapped, -(r**2) * inv_2var), axis=1)
+
+    def phys_cv_bias(params_packed, std, xi, xi_mask, g_ref=None):
+        f_xi = cv_forces(params_packed, std, xi.reshape(1, -1), g_ref)[0:1]
+        force = (f_xi * np.asarray(xi_mask, dtype=f_xi.dtype)).flatten()
+        cv_bias = (1.0 - _alpha) * force
+        if xi_restraints is not None:
+            lo, hi, kl, kh = xi_restraints
+            f_rest = apply_restraints(lo, hi, kl, kh, xi.reshape(_method_dims))
+            cv_bias = cv_bias + (-f_rest)
+        return cv_bias
 
     def core_step(
         si, xi_key, si_key, params_packed, std, masks, xi, Jxi, pos, ids, bias_shape, g_ref=None
@@ -251,27 +293,51 @@ def build_replica_step_kernel(
         next_xi_key, _ = random.split(xi_key, 2)
         next_si_key, si_noise_subkey = random.split(si_key, 2)
 
-        # Fuse xi and si force evaluation for XLA efficiency
-        pts_fused = np.concatenate([xi.reshape(1, -1), si], axis=0)
+        if _walker_dtype is None:
+            # Fuse xi and si force evaluation for XLA efficiency
+            pts_fused = np.concatenate([xi.reshape(1, -1), si], axis=0)
 
-        if _metropolis:
-            values_x, forces = energy_and_forces(params_packed, std, pts_fused, g_ref, True)
+            if _metropolis:
+                values_x, forces = energy_and_forces(params_packed, std, pts_fused, g_ref, True)
+            else:
+                forces = cv_forces(params_packed, std, pts_fused, g_ref)
+
+            # ``masks`` holds 1.0 or 0.0 for the (xi, si) warmup regimes, decided on the host
+            xi_mask = np.asarray(masks[0], dtype=forces.dtype)
+            si_mask = np.asarray(masks[1], dtype=forces.dtype)
+
+            force = (forces[0:1] * xi_mask).flatten()
+            si_forces = forces[1:] * si_mask
+            e_x = values_x[1:] if _metropolis else None
+            params_w, std_w, g_ref_w = params_packed, std, g_ref
+            si_w = si
+            restraints_w = si_restraints
         else:
-            forces = cv_forces(params_packed, std, pts_fused, g_ref)
+            cv_bias = phys_cv_bias(params_packed, std, xi, masks[0], g_ref)
+            dtype = _walker_dtype
+            si_w = np.asarray(si, dtype=dtype)
+            params_w = _cast_floating_tree(params_packed, dtype)
+            std_w = np.asarray(std, dtype=dtype)
+            g_ref_w = None if g_ref is None else np.asarray(g_ref, dtype=dtype)
+            si_mask = np.asarray(masks[1], dtype=dtype)
+            if _metropolis:
+                e_x, forces_si = energy_and_forces(params_w, std_w, si_w, g_ref_w, False)
+            else:
+                forces_si = cv_forces(params_w, std_w, si_w, g_ref_w, has_physical_row=False)
+                e_x = None
+            si_forces = forces_si * si_mask
+            restraints_w = (
+                None
+                if si_restraints is None
+                else tuple(np.asarray(arr, dtype=dtype) for arr in si_restraints)
+            )
 
-        # ``masks`` holds 1.0 or 0.0 for the (xi, si) warmup regimes, decided on the host
-        xi_mask = np.asarray(masks[0], dtype=forces.dtype)
-        si_mask = np.asarray(masks[1], dtype=forces.dtype)
-
-        force = (forces[0:1] * xi_mask).flatten()
-        si_forces = forces[1:] * si_mask
-
-        cv_bias = (1.0 - _alpha) * force
-
-        if xi_restraints is not None:
-            lo, hi, kl, kh = xi_restraints
-            f_rest = apply_restraints(lo, hi, kl, kh, xi.reshape(_method_dims))
-            cv_bias = cv_bias + (-f_rest)
+        if _walker_dtype is None:
+            cv_bias = (1.0 - _alpha) * force
+            if xi_restraints is not None:
+                lo, hi, kl, kh = xi_restraints
+                f_rest = apply_restraints(lo, hi, kl, kh, xi.reshape(_method_dims))
+                cv_bias = cv_bias + (-f_rest)
 
         bias = np.reshape(Jxi.T @ cv_bias, bias_shape)
 
@@ -279,37 +345,119 @@ def build_replica_step_kernel(
             eforce, _ = external_force_fn(pos, ids)
             bias -= np.asarray(eforce, dtype=bias.dtype)
 
-        si_step = -(_alpha * _dt_si / _gamma_si) * si_forces
-        _si_noise = random.normal(si_noise_subkey, shape=si.shape)
-        si_step = si_step + (np.sqrt(2.0 * _dt_si * _kT / _gamma_si) * _si_noise)
+        w_dtype = si_w.dtype
+        si_step = -np.asarray(_alpha * _dt_si / _gamma_si, dtype=w_dtype) * si_forces
+        _si_noise = random.normal(si_noise_subkey, shape=si_w.shape, dtype=w_dtype)
+        si_step = si_step + (
+            np.asarray(numpy.sqrt(2.0 * _dt_si * _kT / _gamma_si), dtype=w_dtype) * _si_noise
+        )
 
-        if si_restraints is not None:
-            lo, hi, kl, kh = si_restraints
-            f_rest = apply_restraints(lo, hi, kl, kh, si)
-            si_step = si_step - ((_dt_si / _gamma_si) * f_rest)
+        if restraints_w is not None:
+            lo, hi, kl, kh = restraints_w
+            f_rest = apply_restraints(lo, hi, kl, kh, si_w)
+            si_step = si_step - (np.asarray(_dt_si / _gamma_si, dtype=w_dtype) * f_rest)
 
-        si_wrapped = wrap_pbc(si + si_step, _periodic_mask)
+        si_wrapped = wrap_pbc(si_w + si_step, _periodic_mask)
         accepted_fraction = None
         if _metropolis:
             # Metropolis-Hastings correction of the Euler-Langevin proposal (MALA).
             next_si_key, accept_key = random.split(next_si_key, 2)
-            mu_x = -(_alpha * _dt_si / _gamma_si) * si_forces
-            e_y, f_y = energy_and_forces(params_packed, std, si_wrapped, g_ref, False)
-            mu_y = -(_alpha * _dt_si / _gamma_si) * (f_y * si_mask)
-            if si_restraints is not None:
-                mu_x -= (_dt_si / _gamma_si) * f_rest
-                mu_y -= (_dt_si / _gamma_si) * apply_restraints(lo, hi, kl, kh, si_wrapped)
-            d = periodic_delta(si_wrapped - si)
+            alpha_dt_gamma = np.asarray(_alpha * _dt_si / _gamma_si, dtype=w_dtype)
+            dt_gamma = np.asarray(_dt_si / _gamma_si, dtype=w_dtype)
+            mu_x = -alpha_dt_gamma * si_forces
+            e_y, f_y = energy_and_forces(params_w, std_w, si_wrapped, g_ref_w, False)
+            mu_y = -alpha_dt_gamma * (f_y * si_mask)
+            if restraints_w is not None:
+                mu_x -= dt_gamma * f_rest
+                mu_y -= dt_gamma * apply_restraints(lo, hi, kl, kh, si_wrapped)
+            d = periodic_delta(si_wrapped - si_w)
             log_q_fwd = log_wrapped_gaussian(d - mu_x, proposal_var)
             log_q_bwd = log_wrapped_gaussian(-d - mu_y, proposal_var)
-            delta = _alpha * (e_y - values_x[1:]) * si_mask
-            delta += restraint_energy(si_wrapped) - restraint_energy(si)
-            log_a = -delta / _kT + log_q_bwd - log_q_fwd
+            delta = np.asarray(_alpha, dtype=w_dtype) * (e_y - e_x) * si_mask
+            delta += restraint_energy(si_wrapped, restraints_w) - restraint_energy(
+                si_w, restraints_w
+            )
+            log_a = -delta * np.asarray(1.0 / _kT, dtype=w_dtype) + log_q_bwd - log_q_fwd
             u = random.uniform(accept_key, shape=log_a.shape, dtype=log_a.dtype)
             accept = np.log(u) < log_a
-            si_wrapped = np.where(accept[:, None], si_wrapped, si)
+            si_wrapped = np.where(accept[:, None], si_wrapped, si_w)
             accepted_fraction = np.mean(accept, dtype=np.float32)
         return bias, si_wrapped, next_xi_key, next_si_key, accepted_fraction
+
+    if _metropolis:
+
+        def walker_scan(si, si_key, params_packed, std, si_mask_val, g_ref, n_steps):
+            dtype = _walker_dtype if _walker_dtype is not None else si.dtype
+            si_init = np.asarray(si, dtype=dtype)
+            params_w = _cast_floating_tree(params_packed, _walker_dtype)
+            std_w = np.asarray(std, dtype=dtype)
+            g_ref_w = None if g_ref is None else np.asarray(g_ref, dtype=dtype)
+            si_mask = np.asarray(si_mask_val, dtype=dtype)
+            alpha_w = np.asarray(_alpha, dtype=dtype)
+            alpha_dt_gamma = np.asarray(_alpha * _dt_si / _gamma_si, dtype=dtype)
+            dt_gamma = np.asarray(_dt_si / _gamma_si, dtype=dtype)
+            noise_scale = np.asarray(numpy.sqrt(2.0 * _dt_si * _kT / _gamma_si), dtype=dtype)
+            inv_kT = np.asarray(1.0 / _kT, dtype=dtype)
+            restraints_w = (
+                None
+                if si_restraints is None
+                else tuple(np.asarray(arr, dtype=dtype) for arr in si_restraints)
+            )
+
+            e_x0, f_x0 = energy_and_forces(params_w, std_w, si_init, g_ref_w, False)
+            if restraints_w is not None:
+                lo, hi, kl, kh = restraints_w
+                f_rx0 = apply_restraints(lo, hi, kl, kh, si_init)
+                e_rx0 = restraint_energy(si_init, restraints_w)
+                init_carry = (si_init, si_key, e_x0, f_x0, f_rx0, e_rx0)
+            else:
+                init_carry = (si_init, si_key, e_x0, f_x0)
+
+            def step_body(carry, _):
+                if restraints_w is not None:
+                    cur_si, cur_key, e_x, f_x, f_rx, e_rx = carry
+                else:
+                    cur_si, cur_key, e_x, f_x = carry
+                next_key, noise_key = random.split(cur_key, 2)
+                si_forces = f_x * si_mask
+                mu_x = -alpha_dt_gamma * si_forces
+                if restraints_w is not None:
+                    mu_x = mu_x - dt_gamma * f_rx
+                noise = random.normal(noise_key, shape=cur_si.shape, dtype=dtype)
+                prop_si = wrap_pbc(cur_si + mu_x + noise_scale * noise, _periodic_mask)
+
+                next_key, accept_key = random.split(next_key, 2)
+                e_y, f_y = energy_and_forces(params_w, std_w, prop_si, g_ref_w, False)
+                mu_y = -alpha_dt_gamma * (f_y * si_mask)
+                if restraints_w is not None:
+                    lo, hi, kl, kh = restraints_w
+                    f_ry = apply_restraints(lo, hi, kl, kh, prop_si)
+                    e_ry = restraint_energy(prop_si, restraints_w)
+                    mu_y = mu_y - dt_gamma * f_ry
+                d = periodic_delta(prop_si - cur_si)
+                log_q_fwd = log_wrapped_gaussian(d - mu_x, proposal_var)
+                log_q_bwd = log_wrapped_gaussian(-d - mu_y, proposal_var)
+                delta = alpha_w * (e_y - e_x) * si_mask
+                if restraints_w is not None:
+                    delta = delta + (e_ry - e_rx)
+                log_a = -delta * inv_kT + log_q_bwd - log_q_fwd
+                u = random.uniform(accept_key, shape=log_a.shape, dtype=log_a.dtype)
+                accept = np.log(u) < log_a
+                next_si = np.where(accept[:, None], prop_si, cur_si)
+                next_e = np.where(accept, e_y, e_x)
+                next_f = np.where(accept[:, None], f_y, f_x)
+                acc_frac = np.mean(accept, dtype=np.float32)
+                if restraints_w is not None:
+                    next_fr = np.where(accept[:, None], f_ry, f_rx)
+                    next_er = np.where(accept, e_ry, e_rx)
+                    return (next_si, next_key, next_e, next_f, next_fr, next_er), acc_frac
+                return (next_si, next_key, next_e, next_f), acc_frac
+
+            final_carry, acc_series = scan(step_body, init_carry, None, length=int(n_steps))
+            final_si, final_key = final_carry[0], final_carry[1]
+            return final_si, final_key, np.sum(acc_series, dtype=np.float64)
+    else:
+        walker_scan = None
 
     independence_move = None
     if walker_independence is not None:
@@ -328,7 +476,11 @@ def build_replica_step_kernel(
     return {
         "core_step": core_step,
         "cv_forces": cv_forces,
+        "phys_cv_bias": phys_cv_bias,
+        "walker_scan": walker_scan,
         "independence_move": independence_move,
+        "has_physical_bias": _has_physical_bias,
+        "external_force_fn": external_force_fn,
         "bias_cap_kT": _bias_cap_kT,
         "wrap_pbc": wrap_pbc,
         "dims": _method_dims,
@@ -453,7 +605,9 @@ def _build_independence_move(
     return move
 
 
-def build_host_update(kernel, cv, helpers, natoms, epoch_fn=None, steps_per_epoch=None):
+def build_host_update(
+    kernel, cv, helpers, natoms, epoch_fn=None, steps_per_epoch=None, cv_eval=None
+):
     """
     Builds ``update(snapshot, state)``, the per-step function of a replica.
 
@@ -483,6 +637,119 @@ def build_host_update(kernel, cv, helpers, natoms, epoch_fn=None, steps_per_epoc
 
     capped = kernel.get("bias_cap_kT") is not None
 
+    @jit
+    def log_si(rows, idx, si):
+        rows = rows.at[idx].set(np.asarray(si, dtype=rows.dtype))
+        return rows, (idx + np.asarray(1, dtype=np.int32)) % np.asarray(
+            rows.shape[0], dtype=np.int32
+        )
+
+    def _write_xi(step_state, xi):
+        rows, idx = step_state.xi_epoch_rows, step_state.xi_write_idx
+        rows = rows.at[idx].set(np.asarray(xi.reshape(dims), dtype=rows.dtype))
+        # Circular buffer: the index wraps so the buffer always holds the most recent rows.
+        idx = (idx + np.asarray(1, dtype=np.int32)) % np.asarray(rows.shape[0], dtype=np.int32)
+        return rows, idx
+
+    walker_scan = kernel.get("walker_scan")
+    if walker_scan is not None and steps_per_epoch is not None and cv_eval is not None:
+        phys_cv_bias = kernel["phys_cv_bias"]
+        has_phys_bias = bool(kernel.get("has_physical_bias", True))
+        ext_force = kernel.get("external_force_fn")
+        spe = int(steps_per_epoch)
+
+        @partial(jit, static_argnames=("xi_log",))
+        def phys_step(step_state, params_packed, std, masks, snapshot, g_ref=None, *, xi_log):
+            data = helpers.query(snapshot)
+            pos = data.positions[:, :3]
+            ids = data.indices
+            xi_key, _ = random.split(step_state.xi_key, 2)
+            if not has_phys_bias:
+                xi = cv_eval(data)
+                bias = np.zeros(bias_shape, dtype=pos.dtype)
+            else:
+                xi, vjp_fn = jax.vjp(lambda p: cv_eval(_PosView(p, ids)), pos)
+                cv_bias = phys_cv_bias(params_packed, std, xi, masks[0], g_ref)
+                cotangent = np.asarray(cv_bias, dtype=xi.dtype).reshape(xi.shape)
+                bias = np.reshape(vjp_fn(cotangent)[0], bias_shape)
+                if ext_force is not None:
+                    eforce, _ = ext_force(pos, ids)
+                    bias = bias - np.asarray(eforce, dtype=bias.dtype)
+            if not xi_log:
+                return xi, bias, xi_key
+            rows, idx = _write_xi(step_state, xi)
+            return xi, bias, xi_key, rows, idx
+
+        @partial(jit, static_argnames=("n_steps",))
+        def advance_walkers(
+            si, si_key, mala_acceptance, params_packed, std, si_mask_val, g_ref, *, n_steps
+        ):
+            next_si, next_si_key, acc_sum = walker_scan(
+                si, si_key, params_packed, std, si_mask_val, g_ref, n_steps
+            )
+            batch_acc = np.asarray((acc_sum, n_steps), dtype=np.float64)
+            next_acc = batch_acc if mala_acceptance is None else mala_acceptance + batch_acc
+            return next_si, next_si_key, next_acc
+
+        def _walker_flush_steps(k):
+            is_warm_end = si_warm > 0 and k == si_warm
+            if not (is_warm_end or _due(k, period_si) or k % spe == 0):
+                return 0
+            epoch_prev = ((k - 1) // spe) * spe
+            warm_prev = si_warm if (0 < si_warm < k) else 0
+            p_prev = ((k - 1) // period_si) * period_si
+            si_log_prev = p_prev if p_prev > offset else 0
+            prev_flush = max(0, epoch_prev, warm_prev, si_log_prev)
+            return k - prev_flush
+
+        def update(snapshot, state):
+            if isinstance(snapshot.positions, jax.core.Tracer):
+                raise RuntimeError(
+                    "VESPER keeps its step counter on the host and cannot be traced inside a "
+                    "compiled simulation loop; run the backend without compiling its step "
+                    "(for JAX MD, call `pysages.run(method, ..., jit_compile=False)`)."
+                )
+            ncalls = state.ncalls
+            masks = mask_table[(ncalls >= xi_warm, ncalls >= si_warm)]
+            ncalls = ncalls + 1
+            xi_log = _due(ncalls, period_xi)
+            previous, train = state.step, state.train
+            g_ref = train.g_ref if capped else None
+            xi, bias, xi_key, *written = phys_step(
+                previous, train.nn_packed, train.nn.std, masks, snapshot, g_ref=g_ref, xi_log=xi_log
+            )
+            rows, idx = written if xi_log else (previous.xi_epoch_rows, previous.xi_write_idx)
+            n_walk = _walker_flush_steps(ncalls)
+            if n_walk > 0:
+                si, si_key, mala_acceptance = advance_walkers(
+                    previous.si,
+                    previous.si_key,
+                    previous.mala_acceptance,
+                    train.nn_packed,
+                    train.nn.std,
+                    masks[1],
+                    g_ref,
+                    n_steps=n_walk,
+                )
+            else:
+                si, si_key, mala_acceptance = (
+                    previous.si,
+                    previous.si_key,
+                    previous.mala_acceptance,
+                )
+            new = StepState(xi, bias, si, xi_key, si_key, rows, idx, mala_acceptance)
+            if _due(ncalls, period_si):
+                rows, idx = log_si(train.si_epoch_rows, train.si_write_idx, new.si)
+                train = train._replace(si_epoch_rows=rows, si_write_idx=idx)
+            if epoch_fn is not None and ncalls % spe == 0:
+                train = epoch_fn(train, new.xi_epoch_rows, numpy.int32(ncalls // spe - 1))
+            return VesperState(new, train, ncalls)
+
+        update.step = phys_step
+        update.log_si = log_si
+        update.advance_walkers = advance_walkers
+        return update
+
     @partial(jit, static_argnames=("xi_log",))
     def step(step_state, params_packed, std, masks, snapshot, g_ref=None, *, xi_log):
         data = helpers.query(snapshot)
@@ -501,18 +768,8 @@ def build_host_update(kernel, cv, helpers, natoms, epoch_fn=None, steps_per_epoc
             )
         if not xi_log:
             return xi, bias, si, xi_key, si_key, mala_acceptance
-        rows, idx = step_state.xi_epoch_rows, step_state.xi_write_idx
-        rows = rows.at[idx].set(np.asarray(xi.reshape(dims), dtype=rows.dtype))
-        # Circular buffer: the index wraps so the buffer always holds the most recent rows.
-        idx = (idx + np.asarray(1, dtype=np.int32)) % np.asarray(rows.shape[0], dtype=np.int32)
+        rows, idx = _write_xi(step_state, xi)
         return xi, bias, si, xi_key, si_key, mala_acceptance, rows, idx
-
-    @jit
-    def log_si(rows, idx, si):
-        rows = rows.at[idx].set(np.asarray(si, dtype=rows.dtype))
-        return rows, (idx + np.asarray(1, dtype=np.int32)) % np.asarray(
-            rows.shape[0], dtype=np.int32
-        )
 
     def update(snapshot, state):
         if isinstance(snapshot.positions, jax.core.Tracer):

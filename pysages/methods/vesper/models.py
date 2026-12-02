@@ -374,7 +374,9 @@ class PeriodicNN(Model):
                 else:
                     # Non-periodic: scale to [-1, 1] using grid bounds
                     if grid_lower is not None:
-                        cv_scaled = (cv - grid_lower[i]) * 2 / grid_size[i] - 1
+                        lo_val = grid_lower[i].astype(cv.dtype)
+                        size_val = grid_size[i].astype(cv.dtype)
+                        cv_scaled = (cv - lo_val) * 2 / size_val - 1
                         encoded.append(cv_scaled)
                     else:
                         encoded.append(cv)

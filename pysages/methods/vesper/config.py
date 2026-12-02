@@ -80,6 +80,10 @@ class AuxiliaryWalkers:
     training_fraction: float = 1.0
         Fraction of the walkers of each stored configuration that is used for training;
         the count is rounded down and is at least one.
+
+    dtype: Optional[str] = None
+        Floating-point dtype of the auxiliary walkers (``None``, ``"float32"`` or
+        ``"float64"``). ``None`` uses the default JAX dtype.
     """
 
     n: int
@@ -89,6 +93,7 @@ class AuxiliaryWalkers:
     restraints: Optional[object] = None
     log_period: Optional[int] = None
     training_fraction: float = 1.0
+    dtype: Optional[str] = None
 
     def __post_init__(self):
         _positive_int(self.n, "n")
@@ -99,6 +104,8 @@ class AuxiliaryWalkers:
             _positive_int(self.log_period, "log_period")
         if not 0.0 < self.training_fraction <= 1.0:
             raise ValueError(f"training_fraction must be in (0, 1], got {self.training_fraction!r}")
+        if self.dtype is not None and self.dtype not in ("float32", "float64"):
+            raise ValueError(f"dtype must be None, 'float32' or 'float64', got {self.dtype!r}")
 
 
 @dataclass(frozen=True)

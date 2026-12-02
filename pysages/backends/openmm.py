@@ -225,16 +225,24 @@ def build_helpers(context, sampling_method):
     # The force buffer lives as long as the context, so its view is built once.
     force_view = utils.cached_view(view)
 
-    def bias(snapshot, state, sync_backend):
-        """Adds the computed bias to the forces."""
-        if state.bias is None:
+    if not getattr(sampling_method, "_has_physical_bias", True):
+
+        def bias(snapshot, state, sync_backend):
+            """Unbiased replica: physical bias is identically zero."""
             return
-        # Forces may be computed asynchronously on the GPU, so we need to
-        # synchronize them before applying the bias.
-        sync_backend()
-        forces = force_view(snapshot.forces)
-        forces += host_bias(adapt(state.bias))
-        sync_forces()
+
+    else:
+
+        def bias(snapshot, state, sync_backend):
+            """Adds the computed bias to the forces."""
+            if state.bias is None:
+                return
+            # Forces may be computed asynchronously on the GPU, so we need to
+            # synchronize them before applying the bias.
+            sync_backend()
+            forces = force_view(snapshot.forces)
+            forces += host_bias(adapt(state.bias))
+            sync_forces()
 
     def dimensionality():
         return 3  # all OpenMM simulations boxes are 3-dimensional

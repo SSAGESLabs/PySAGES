@@ -469,3 +469,218 @@ def test_the_move_needs_a_ladder():
     args[4] = args[4][:1]
     with pytest.raises(ValueError, match="ladder"):
         package.VESPER(*args, **dict(built["kwargs"], walker_independence=IMH))
+
+
+# Speedups: walker_scan, float32 walkers, VJP physical forces, unbiased fast path ------------
+
+
+@pytest.mark.parametrize(
+    "clip, target, restrained",
+    [
+        (None, "both", False),
+        (None, "both", True),
+        (5.0, "both", False),
+        (5.0, "walkers", True),
+        (5.0, "md", False),
+    ],
+)
+def test_walker_scan_matches_core_step_fp64(clip, target, restrained):
+    dims = 3
+    restraints = (
+        (np.zeros(dims), np.zeros(dims), np.ones(dims), np.ones(dims)) if restrained else None
+    )
+    kernel = _kernel(
+        von_mises,
+        dims,
+        alpha=0.5,
+        dt=0.3,
+        clip=clip,
+        force_clip_target=target,
+        si_restraints=restraints,
+        walker_metropolis=True,
+    )
+    params = np.asarray([5.0])
+    masks = np.asarray([1.0, 1.0])
+    xi = np.full(dims, 0.25)
+    jxi = np.eye(dims)
+    si0 = random.uniform(random.PRNGKey(40), (128, dims), minval=-PI, maxval=PI)
+    xk0, sk0 = random.PRNGKey(41), random.PRNGKey(42)
+
+    si_core, xk, sk = si0, xk0, sk0
+    accs = []
+    for _ in range(25):
+        _, si_core, xk, sk, acc = kernel["core_step"](
+            si_core, xk, sk, params, 1.0, masks, xi, jxi, None, None, (dims,)
+        )
+        accs.append(float(acc))
+
+    scan_fn = jax.jit(
+        lambda s, k: kernel["walker_scan"](s, k, params, 1.0, masks[1], None, 25)
+    )
+    si_scan, sk_scan, acc_sum = scan_fn(si0, sk0)
+    assert numpy.array_equal(numpy.asarray(sk_scan), numpy.asarray(sk))
+    assert float(np.max(np.abs(si_scan - si_core))) < 1e-12
+    assert float(acc_sum) / 25.0 == pytest.approx(numpy.mean(accs), abs=1e-6)
+
+
+def test_float32_walkers_sample_exact_von_mises_and_restart_bitwise():
+    import dataclasses
+
+    import pysages.methods.vesper as package
+    from pysages.methods.vesper import AuxiliaryWalkers
+
+    with pytest.raises(ValueError, match="dtype"):
+        AuxiliaryWalkers(n=4, friction=1.0, timestep=0.1, dtype="bfloat16")
+    assert AuxiliaryWalkers(n=4, friction=1.0, timestep=0.1, dtype="float32").dtype == "float32"
+
+    kappa = 5.0
+    exact = i1(kappa) / i0(kappa)
+    kernel = _kernel(
+        von_mises, 3, alpha=1.0, dt=0.5, walker_metropolis=True, walker_dtype="float32"
+    )
+    params = np.asarray([kappa])
+    si0 = random.uniform(random.PRNGKey(50), (4000, 3), minval=-PI, maxval=PI, dtype=np.float32)
+    scan_fn = jax.jit(lambda s, k: kernel["walker_scan"](s, k, params, 1.0, 1.0, None, 1500))
+    si_f32, _, _ = scan_fn(si0, random.PRNGKey(51))
+    assert si_f32.dtype == np.float32
+    cos_vals = numpy.cos(numpy.asarray(si_f32)).ravel()
+    se = float(cos_vals.std() / numpy.sqrt(cos_vals.size))
+    assert abs(float(cos_vals.mean()) - exact) < 5.0 * se
+
+    # Also check unadjusted float32 core_step respects walker-only clipping.
+    euler_k = _kernel(
+        von_mises, 3, dt=0.05, clip=1.0, force_clip_target="walkers", walker_dtype="float32"
+    )
+    _, si_eul, _, _, acc_eul = euler_k["core_step"](
+        si0[:8], random.PRNGKey(52), random.PRNGKey(53), params, 1.0, np.ones(2), np.zeros(3),
+        np.eye(3), None, None, (3,),
+    )
+    assert si_eul.dtype == np.float32 and acc_eul is None
+
+    # Ladder bitwise restart with float32 walkers.
+    cfg = copy.deepcopy(golden_configs.CONFIGS["chignolin_lre"])
+    cfg["epochs"] = cfg["kwargs"]["epochs"] = 2
+    ref = harness.build_method(replicas, cfg)
+    built = harness.translate_kwargs(
+        cfg["kwargs"], package, ref.cvs, ref.grid, ref.xi_restraints
+    )
+    built["kwargs"]["walker_metropolis"] = True
+    built["kwargs"]["walkers"] = dataclasses.replace(built["kwargs"]["walkers"], dtype="float32")
+
+    m_straight = package.VESPER(*built["args"], **built["kwargs"])
+    full = harness.run_multi(m_straight, copy.deepcopy(cfg))
+    whole = m_straight.last_checkpoint_epoch_stats[-1]["walker_mala_accept"]
+
+    cfg_1 = copy.deepcopy(cfg)
+    cfg_1["epochs"] = cfg_1["kwargs"]["epochs"] = 1
+    built_1 = harness.translate_kwargs(
+        cfg_1["kwargs"], package, ref.cvs, ref.grid, ref.xi_restraints
+    )
+    built_1["kwargs"]["walker_metropolis"] = True
+    built_1["kwargs"]["walkers"] = dataclasses.replace(
+        built_1["kwargs"]["walkers"], dtype="float32"
+    )
+    m_split = package.VESPER(*built_1["args"], **built_1["kwargs"])
+    mds = {}
+    first = harness.run_multi(m_split, copy.deepcopy(cfg_1), mds=mds)
+    early = m_split.last_checkpoint_epoch_stats[-1]["walker_mala_accept"]
+    resumed = harness.run_multi(
+        m_split, copy.deepcopy(cfg_1), mds=mds, previous=first["__result__"]
+    )
+    late = m_split.last_checkpoint_epoch_stats[-1]["walker_mala_accept"]
+
+    assert all(st.si.dtype == np.float32 for st in full["__result__"].states)
+    assert all(st.si.dtype == np.float32 for st in resumed["__result__"].states)
+    numpy.testing.assert_allclose(whole, numpy.mean([early, late], axis=0), atol=1e-7)
+    for i in range(m_split.replicas):
+        for name in ("final_si", "final_si_key", "final_xi"):
+            key = f"r{i}_{name}"
+            numpy.testing.assert_array_equal(full[key], resumed[key])
+
+
+def test_vjp_bias_matches_dense_jacobian_and_unbiased_fast_path():
+    import pysages
+    from pysages.colvars import DihedralAngle
+    from pysages.methods import CVRestraints
+    from pysages.methods.vesper import AuxiliaryWalkers, Training, VESPER
+
+    cfg = copy.deepcopy(golden_configs.CONFIGS["chignolin_lre"])
+    system = cfg["system"]
+    cvs = [DihedralAngle(tuple(int(i) for i in d)) for d in system["dihedrals"]]
+    dims = len(cvs)
+    edge = PI + 0.1
+    restraints = CVRestraints(
+        numpy.full(dims, -edge),
+        numpy.full(dims, edge),
+        numpy.full(dims, 100.0),
+        numpy.full(dims, 100.0),
+    )
+    grid = pysages.Grid(lower=(-PI,) * dims, upper=(PI,) * dims, shape=(8,) * dims, periodic=True)
+    method = VESPER(
+        cvs,
+        grid,
+        (16,),
+        2.8,
+        [1.0, 0.5],
+        4,
+        1,
+        walkers=AuxiliaryWalkers(n=8, friction=50.0, timestep=0.1),
+        training=Training(max_iters=2),
+        restraints=restraints,
+        periodic_axes=(True,) * dims,
+        walker_metropolis=True,
+        seed=77,
+    )
+    assert method.submethods[0]._has_physical_bias is False
+    assert method.submethods[1]._has_physical_bias is True
+
+    md = harness.FakeMD(system, cfg["md"], 0)
+    snapshot = md.snapshot()
+    helpers = harness.FakeHelpers()
+
+    # Check alpha == 1.0 unbiased replica produces exact zero bias via fast path.
+    _, init0, upd0 = method.submethods[0].build(snapshot, helpers)
+    s0 = upd0(snapshot, init0())
+    assert float(np.max(np.abs(s0.bias))) == 0.0
+
+    # Check alpha == 0.5 biased replica VJP bias matches dense Jxi.T @ cv_bias.
+    r1 = method.submethods[1]
+    _, init1, upd1 = r1.build(snapshot, helpers)
+    s1 = init1()
+    train = s1.train
+    masks = np.asarray([1.0, 1.0], dtype=np.float32)
+    xi_vjp, bias_vjp, _, _, _ = upd1.step(
+        s1.step, train.nn_packed, train.nn.std, masks, snapshot, xi_log=True
+    )
+    from pysages.colvars.core import build as build_cvs
+
+    cv_diff = build_cvs(*r1.cvs, differentiate=True)
+    data = helpers.query(snapshot)
+    xi_dense, jxi = cv_diff(data)
+    bias_dense, _, _, _, _ = r1._compiled_functions["core_step"](
+        s1.si,
+        s1.xi_key,
+        s1.si_key,
+        train.nn_packed,
+        train.nn.std,
+        masks,
+        xi_dense,
+        jxi,
+        data.positions[:, :3],
+        data.indices,
+        bias_vjp.shape,
+    )
+    assert float(np.max(np.abs(xi_vjp - xi_dense))) < 1e-12
+    assert float(np.max(np.abs(bias_vjp - bias_dense))) < 1e-12
+
+
+def test_old_pickles_without_walker_dtype_unpickle_and_run():
+    method, cfg = _ladder(epochs=1, walker_metropolis=True)
+    state = method.__getstate__()
+    del state["walker_dtype"], state["_has_physical_bias"]
+    old = type(method).__new__(type(method))
+    old.__setstate__(state)
+    assert old.walker_dtype is None
+    out = harness.run_multi(old, cfg)
+    out.pop("__result__")
+    assert numpy.isfinite(out["epoch_params"]).all()

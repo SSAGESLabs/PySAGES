@@ -96,6 +96,10 @@ class VESPERReplica(Bias):
             master.periodic_axes if master.periodic_axes is not None else tuple([False] * self.dims)
         )
         self.cv_periods = master.cv_periods
+        self.steps_per_epoch = int(master.steps_per_epoch)
+        self.walker_metropolis = getattr(master, "walker_metropolis", False)
+        self.walker_dtype = getattr(master, "walker_dtype", None)
+        self._has_physical_bias = master._replica_has_physical_bias(self.alpha)
         self.external_force = master.external_force
         self._ext_force = None
         if self.external_force is not None:
@@ -118,8 +122,10 @@ class VESPERReplica(Bias):
             force_clip_kT=self.force_clip_kT,
             bias_cap_kT=self.bias_cap_kT,
             force_clip_target=getattr(master, "force_clip_target", "both"),
-            walker_metropolis=getattr(master, "walker_metropolis", False),
+            walker_metropolis=self.walker_metropolis,
             walker_independence=getattr(master, "walker_independence", None),
+            walker_dtype=self.walker_dtype,
+            has_physical_bias=self._has_physical_bias,
             hist_periods_xi=self.hist_periods_xi,
             hist_periods_si=self.hist_periods_si,
             hist_offsets=self.hist_offsets,
@@ -130,21 +136,48 @@ class VESPERReplica(Bias):
         return build_replica_bindings(self, snapshot, helpers, initial_state=initial_state)
 
 
+def _cast_walkers(si, walker_dtype):
+    if walker_dtype is None:
+        return si
+    target = np.float32 if walker_dtype == "float32" else np.float64
+    return si if si.dtype == target else np.asarray(si, dtype=target)
+
+
 def build_replica_bindings(
     replica, snapshot, helpers, *, initial_state: Optional[VesperState] = None
 ):
     """Returns ``(snapshot, initialize, update)`` for one replica adapter."""
-    cv = _build_cvs(*replica.cvs, differentiate=True)
+    if getattr(replica, "walker_metropolis", False):
+        cv = None
+        cv_eval = _build_cvs(*replica.cvs, differentiate=False)
+        replica.snapshot_cv = lambda snap: cv_eval(helpers.query(snap))
+    else:
+        cv = _build_cvs(*replica.cvs, differentiate=True)
+        cv_eval = None
+        # CV of a snapshot of the configuration, for the exchange on the current configurations
+        replica.snapshot_cv = lambda snap: cv(helpers.query(snap))[0]
     natoms = np.size(snapshot.positions, 0)
-    update = build_host_update(replica._compiled_functions, cv, helpers, natoms)
-    # CV of a snapshot of the configuration, for the exchange on the current configurations
-    replica.snapshot_cv = lambda snap: cv(helpers.query(snap))[0]
+    update = build_host_update(
+        replica._compiled_functions,
+        cv,
+        helpers,
+        natoms,
+        steps_per_epoch=getattr(replica, "steps_per_epoch", None),
+        cv_eval=cv_eval,
+    )
+    walker_dtype = getattr(replica, "walker_dtype", None)
 
     def initialize():
         if initial_state is not None:
-            return initial_state.with_(ncalls=int(numpy.asarray(initial_state.ncalls)))
-        xi, _ = cv(helpers.query(snapshot))
-        si = np.tile(xi.reshape(1, -1), (replica.n_walkers_si, 1))
+            restored = initial_state.with_(ncalls=int(numpy.asarray(initial_state.ncalls)))
+            si = _cast_walkers(restored.si, walker_dtype)
+            return restored if si is restored.si else restored.with_(si=si)
+        xi = (
+            cv_eval(helpers.query(snapshot))
+            if cv_eval is not None
+            else cv(helpers.query(snapshot))[0]
+        )
+        si = _cast_walkers(np.tile(xi.reshape(1, -1), (replica.n_walkers_si, 1)), walker_dtype)
         xi_key, si_key = random.split(replica.key, 2)
         loss_history, fit_steps_history, snis_diag_history = empty_history_arrays(
             replica.history_length

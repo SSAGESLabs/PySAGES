@@ -21,6 +21,7 @@ from jax import numpy as np
 from jax import random
 
 from pysages.backends.core import BIND_OPTIONS
+from pysages.colvars.angles import DihedralAngle
 from pysages.colvars.core import build as _build_cvs
 from pysages.grids import build_grid, get_info
 from pysages.methods.core import (
@@ -50,7 +51,7 @@ from .layout import derive_minibatch_layout
 from .models import build_model
 from .objectives import build_loss
 from .optimizers import build_optimizer
-from .replicas import VESPERReplica, _final_value
+from .replicas import VESPERReplica, _cast_walkers, _final_value
 from .state import (
     NNData,
     StepState,
@@ -98,6 +99,28 @@ def _snis_value(pair):
     if pair is None:
         return -1.0, -1.0
     return tuple(-1.0 if value is None else float(value) for value in pair)
+
+
+def _restraints_inactive_on_cvs(restraints, cvs):
+    """``True`` when harmonic CV restraints vanish identically on the CVs' codomain."""
+    if restraints is None:
+        return True
+    lo, hi, kl, ku = restraints
+    lo_arr = numpy.asarray(lo, dtype=float)
+    hi_arr = numpy.asarray(hi, dtype=float)
+    kl_arr = numpy.asarray(kl, dtype=float)
+    ku_arr = numpy.asarray(ku, dtype=float)
+    if numpy.all(kl_arr == 0.0) and numpy.all(ku_arr == 0.0):
+        return True
+    if len(cvs) != len(lo_arr):
+        return False
+    pi_margin = numpy.pi + 1e-5
+    for i, cv in enumerate(cvs):
+        low_ok = kl_arr[i] == 0.0 or (isinstance(cv, DihedralAngle) and lo_arr[i] < -pi_margin)
+        high_ok = ku_arr[i] == 0.0 or (isinstance(cv, DihedralAngle) and hi_arr[i] > pi_margin)
+        if not (low_ok and high_ok):
+            return False
+    return True
 
 
 class VESPER(NNSamplingMethod):
@@ -348,6 +371,8 @@ class VESPER(NNSamplingMethod):
         )
         self.gamma_si_list = self._per_replica(walkers.friction)
         self.dt_si_list = self._per_replica(walkers.timestep)
+        self.walker_dtype = walkers.dtype
+        self._has_physical_bias = self._replica_has_physical_bias(self.alphas[0])
 
         # Loss, optimizer, averaging and buffer layout
         self._apply_training(training)
@@ -568,6 +593,11 @@ class VESPER(NNSamplingMethod):
             return None
         return jax.jit(lambda pos, ids: self.external_force(pos, ids))
 
+    def _replica_has_physical_bias(self, alpha: float) -> bool:
+        if float(alpha) != 1.0 or self.external_force is not None:
+            return True
+        return not _restraints_inactive_on_cvs(self.xi_restraints, self.cvs)
+
     def _build_kernel_bundle(self):
         if self.execution_mode == "single":
             single_step_kernel = build_replica_step_kernel(
@@ -593,6 +623,8 @@ class VESPER(NNSamplingMethod):
                 bias_cap_kT=self.bias_cap_kT,
                 force_clip_target=getattr(self, "force_clip_target", "both"),
                 walker_metropolis=getattr(self, "walker_metropolis", False),
+                walker_dtype=getattr(self, "walker_dtype", None),
+                has_physical_bias=getattr(self, "_has_physical_bias", True),
                 hist_periods_xi=self.hist_periods_xi,
                 hist_periods_si=self.hist_periods_si,
                 hist_offsets=self.hist_offsets,
@@ -670,6 +702,9 @@ class VESPER(NNSamplingMethod):
             self.use_periodic_embedding,
             self.periodic_input_gain_mode,
         )
+        if not hasattr(self, "walker_dtype"):
+            self.walker_dtype = None
+        self._has_physical_bias = self._replica_has_physical_bias(self.alphas[0])
         self.model.parameters = parameters
         self.kernels = self._build_kernel_bundle()
         self.submethods = self._build_private_replica_methods()
@@ -789,11 +824,17 @@ def build_single_bindings(
     method, single_kernel, snapshot, helpers, *, initial_state: Optional[VesperState] = None
 ):
     """Returns ``(snapshot, initialize, update)`` for a single replica."""
-    cv = _build_cvs(*method.cvs, differentiate=True)
+    if getattr(method, "walker_metropolis", False):
+        cv = None
+        cv_eval = _build_cvs(*method.cvs, differentiate=False)
+    else:
+        cv = _build_cvs(*method.cvs, differentiate=True)
+        cv_eval = None
     step_kernel = method.kernels["single_step"]
     epoch_fn = single_kernel["epoch_fn"]
     init_opt = single_kernel["init_opt"]
     natoms = np.size(snapshot.positions, 0)
+    walker_dtype = getattr(method, "walker_dtype", None)
 
     def initialize():
         if initial_state is not None:
@@ -802,10 +843,15 @@ def build_single_bindings(
                 restored = restored.with_(
                     g_ref=_initial_g_ref(method, restored.nn_packed, restored.xi)
                 )
-            return restored
-        xi, _ = cv(helpers.query(snapshot))
+            si = _cast_walkers(restored.si, walker_dtype)
+            return restored if si is restored.si else restored.with_(si=si)
+        xi = (
+            cv_eval(helpers.query(snapshot))
+            if cv_eval is not None
+            else cv(helpers.query(snapshot))[0]
+        )
         bias = np.zeros((natoms, helpers.dimensionality()))
-        si = np.tile(xi.reshape(1, -1), (method.n_walkers_si, 1))
+        si = _cast_walkers(np.tile(xi.reshape(1, -1), (method.n_walkers_si, 1)), walker_dtype)
         key_main = random.PRNGKey(method.seed)
         xi_key, si_key = random.split(key_main, 2)
         current_params, _ = unpack(method.model.parameters)
@@ -862,6 +908,7 @@ def build_single_bindings(
         natoms,
         epoch_fn=epoch_fn,
         steps_per_epoch=int(method.steps_per_epoch),
+        cv_eval=cv_eval,
     )
     return snapshot, initialize, update
 
