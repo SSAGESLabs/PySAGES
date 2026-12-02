@@ -196,6 +196,7 @@ def SirenLayer(
 
 @dispatch
 def build_transform_layer(transform: Optional[Callable] = None):
+    """Return a single-element stax layer tuple wrapping ``transform``, or an empty tuple."""
     return () if transform is None else (stax.elementwise(transform),)
 
 

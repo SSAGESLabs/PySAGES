@@ -185,7 +185,9 @@ class VesperCoupling:
         if independence:
             # The physical rows of the epoch, read before the push empties the buffers.
             rows = [sampler.state.xi_epoch_rows for sampler in replicas.samplers]
-        checkpoint = self.checkpoint_interval is not None and timestep % self.checkpoint_interval == 0
+        checkpoint = (
+            self.checkpoint_interval is not None and timestep % self.checkpoint_interval == 0
+        )
         mala_accept = None
         if getattr(method, "walker_metropolis", False) and (checkpoint or timestep == self.end):
             mala_accept = replicas.gather(
@@ -553,8 +555,15 @@ class VesperExchange:
 
 
 def run_ladder(
-    method_or_result, context_generator, context_args, comm=None, *,
-    checkpoint_interval=None, checkpoint_observer=None, restore_native=None, **backend_kwargs,
+    method_or_result,
+    context_generator,
+    context_args,
+    comm=None,
+    *,
+    checkpoint_interval=None,
+    checkpoint_observer=None,
+    restore_native=None,
+    **backend_kwargs,
 ):
     """
     Runs the ladder of a :class:`VESPER` method with :func:`pysages.replicas.run_replicas`.

@@ -25,8 +25,9 @@ from . import golden_configs, harness
 PI = numpy.pi
 
 
-def _kernel(model_apply, dims, *, alpha=1.0, dt=0.05, clip=None, periodic=True,
-            si_restraints=None, **kwargs):
+def _kernel(
+    model_apply, dims, *, alpha=1.0, dt=0.05, clip=None, periodic=True, si_restraints=None, **kwargs
+):
     return build_replica_step_kernel(
         model_apply,
         alpha=alpha,
@@ -232,8 +233,13 @@ def test_restrained_mala_preserves_gaussian(mask):
         return 0.5 * params[0] * x**2
 
     step = _kernel(
-        energy, 1, dt=0.6, alpha=0.5, periodic=False,
-        si_restraints=_harmonic_restraint(), walker_metropolis=True,
+        energy,
+        1,
+        dt=0.6,
+        alpha=0.5,
+        periodic=False,
+        si_restraints=_harmonic_restraint(),
+        walker_metropolis=True,
     )["core_step"]
     params = np.asarray([2.0])
     variance = 1.0 / (1.0 + mask)
@@ -257,7 +263,11 @@ def test_restrained_independence_move_preserves_gaussian_during_warmup():
 
     spec = WalkerIndependence(sigma=0.7, broad_weight=1.0, centers=128)
     move = _kernel(
-        flat, 1, periodic=False, si_restraints=_harmonic_restraint(), walker_independence=spec,
+        flat,
+        1,
+        periodic=False,
+        si_restraints=_harmonic_restraint(),
+        walker_independence=spec,
     )["independence_move"]
     rows = 2.0 + 2.0 * random.normal(random.PRNGKey(31), (256, 1))
     initial = random.normal(random.PRNGKey(32), (16384, 1))
@@ -514,9 +524,7 @@ def test_walker_scan_matches_core_step_fp64(clip, target, restrained):
         )
         accs.append(float(acc))
 
-    scan_fn = jax.jit(
-        lambda s, k: kernel["walker_scan"](s, k, params, 1.0, masks[1], None, 25)
-    )
+    scan_fn = jax.jit(lambda s, k: kernel["walker_scan"](s, k, params, 1.0, masks[1], None, 25))
     si_scan, sk_scan, acc_sum = scan_fn(si0, sk0)
     assert numpy.array_equal(numpy.asarray(sk_scan), numpy.asarray(sk))
     assert float(np.max(np.abs(si_scan - si_core))) < 1e-12
@@ -552,8 +560,17 @@ def test_float32_walkers_sample_exact_von_mises_and_restart_bitwise():
         von_mises, 3, dt=0.05, clip=1.0, force_clip_target="walkers", walker_dtype="float32"
     )
     _, si_eul, _, _, acc_eul = euler_k["core_step"](
-        si0[:8], random.PRNGKey(52), random.PRNGKey(53), params, 1.0, np.ones(2), np.zeros(3),
-        np.eye(3), None, None, (3,),
+        si0[:8],
+        random.PRNGKey(52),
+        random.PRNGKey(53),
+        params,
+        1.0,
+        np.ones(2),
+        np.zeros(3),
+        np.eye(3),
+        None,
+        None,
+        (3,),
     )
     assert si_eul.dtype == np.float32 and acc_eul is None
 
@@ -561,9 +578,7 @@ def test_float32_walkers_sample_exact_von_mises_and_restart_bitwise():
     cfg = copy.deepcopy(golden_configs.CONFIGS["chignolin_lre"])
     cfg["epochs"] = cfg["kwargs"]["epochs"] = 2
     ref = harness.build_method(replicas, cfg)
-    built = harness.translate_kwargs(
-        cfg["kwargs"], package, ref.cvs, ref.grid, ref.xi_restraints
-    )
+    built = harness.translate_kwargs(cfg["kwargs"], package, ref.cvs, ref.grid, ref.xi_restraints)
     built["kwargs"]["walker_metropolis"] = True
     built["kwargs"]["walkers"] = dataclasses.replace(built["kwargs"]["walkers"], dtype="float32")
 
@@ -602,7 +617,7 @@ def test_vjp_bias_matches_dense_jacobian_and_unbiased_fast_path():
     import pysages
     from pysages.colvars import DihedralAngle
     from pysages.methods import CVRestraints
-    from pysages.methods.vesper import AuxiliaryWalkers, Training, VESPER
+    from pysages.methods.vesper import VESPER, AuxiliaryWalkers, Training
 
     cfg = copy.deepcopy(golden_configs.CONFIGS["chignolin_lre"])
     system = cfg["system"]

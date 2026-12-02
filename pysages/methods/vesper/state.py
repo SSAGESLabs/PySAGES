@@ -283,6 +283,7 @@ class EpochOutput(NamedTuple):
 
 
 def empty_history_arrays(history_length):
+    """Allocate NaN/zero epoch history arrays for loss, fit steps, and SNIS diagnostics."""
     if int(history_length) <= 0:
         return (
             np.zeros((0,), dtype=np.float32),

@@ -13,9 +13,9 @@ from functools import partial
 
 import jax
 import numpy
-from jax import grad, jit, value_and_grad
+from jax import grad, jit
 from jax import numpy as np
-from jax import random, vmap
+from jax import random, value_and_grad, vmap
 from jax.lax import scan
 
 from pysages.methods.restraints import apply_restraints
@@ -112,6 +112,15 @@ def build_replica_step_kernel(
     adds its energy to the target and its drift to both proposal densities. That restraint
     remains active during walker warmup, when the neural part of the target is switched off.
 
+    ``walker_dtype`` (``None``, ``"float32"`` or ``"float64"``) casts the auxiliary walkers and
+    the walker-side energy/force evaluation to that floating-point precision while keeping physical
+    coordinates in their simulation dtype. Setting ``has_physical_bias=False`` skips the physical
+    bias computation when the bias force on the physical system is identically zero. The returned
+    dictionary also exposes ``phys_cv_bias`` (physical CV force before pullback to atomic
+    coordinates) and, when ``walker_metropolis=True``, ``walker_scan`` (an XLA-compiled multi-step
+    MALA loop that caches current energies and forces across steps while preserving the exact
+    per-step PRNG sequence).
+
     ``walker_independence`` (a :class:`~.config.WalkerIndependence`, or ``None``) adds the entry
     ``independence_move`` (see :func:`_build_independence_move`); with ``None`` it is ``None``
     and the step is unchanged.
@@ -123,9 +132,7 @@ def build_replica_step_kernel(
     _clip_rows = force_clip_target
     _metropolis = bool(walker_metropolis)
     if walker_dtype is not None and walker_dtype not in _WALKER_DTYPES:
-        raise ValueError(
-            f"walker_dtype must be None, 'float32' or 'float64', got {walker_dtype!r}"
-        )
+        raise ValueError(f"walker_dtype must be None, 'float32' or 'float64', got {walker_dtype!r}")
     _walker_dtype = _WALKER_DTYPES[walker_dtype] if walker_dtype is not None else None
     _has_physical_bias = bool(has_physical_bias)
     _force_clip_kT = force_clip_kT
@@ -141,7 +148,9 @@ def build_replica_step_kernel(
         return _bias_cap_kT * np.tanh((g - g_ref) / _bias_cap_kT)
 
     batched_force_capped = jit(vmap(grad(capped_energy_packed, argnums=2), in_axes=(None, None, 0)))
-    batched_value_force = jit(vmap(value_and_grad(scalar_energy_packed, argnums=1), in_axes=(None, 0)))
+    batched_value_force = jit(
+        vmap(value_and_grad(scalar_energy_packed, argnums=1), in_axes=(None, 0))
+    )
     batched_value_force_capped = jit(
         vmap(value_and_grad(capped_energy_packed, argnums=2), in_axes=(None, None, 0))
     )
@@ -236,7 +245,7 @@ def build_replica_step_kernel(
     images_per_side = 0
     if periodic_lengths:
         # The first omitted image is at least (images_per_side + 1/2) periods away.
-        relative_var = proposal_var / min(periodic_lengths)**2
+        relative_var = proposal_var / min(periodic_lengths) ** 2
         images_per_side = max(1, int(numpy.ceil(numpy.sqrt(0.25 + 80 * relative_var) - 0.5)))
         if images_per_side > 16:
             raise ValueError("The walker proposal is too broad for the wrapped Gaussian evaluator")
@@ -276,186 +285,261 @@ def build_replica_step_kernel(
             wrapped = jax.nn.logsumexp(images, axis=-1)
         return np.sum(np.where(mask, wrapped, -(r**2) * inv_2var), axis=1)
 
-    def phys_cv_bias(params_packed, std, xi, xi_mask, g_ref=None):
-        f_xi = cv_forces(params_packed, std, xi.reshape(1, -1), g_ref)[0:1]
-        force = (f_xi * np.asarray(xi_mask, dtype=f_xi.dtype)).flatten()
-        cv_bias = (1.0 - _alpha) * force
+    def _eval_cv_bias(force_row, xi):
+        cv_bias = (1.0 - _alpha) * force_row
         if xi_restraints is not None:
             lo, hi, kl, kh = xi_restraints
             f_rest = apply_restraints(lo, hi, kl, kh, xi.reshape(_method_dims))
             cv_bias = cv_bias + (-f_rest)
         return cv_bias
 
+    def phys_cv_bias(params_packed, std, xi, xi_mask, g_ref=None):
+        """Deployed physical CV force before pulling back to Cartesian coordinates."""
+        f_xi = cv_forces(params_packed, std, xi.reshape(1, -1), g_ref)[0:1]
+        force = (f_xi * np.asarray(xi_mask, dtype=f_xi.dtype)).flatten()
+        return _eval_cv_bias(force, xi)
+
+    def _cast_restraints(restraints, dtype):
+        if restraints is None:
+            return None
+        return tuple(np.asarray(arr, dtype=dtype) for arr in restraints)
+
+    def _mala_transition(
+        walkers,
+        walker_key,
+        energy_cur,
+        force_cur,
+        restraint_force_cur,
+        restraint_energy_cur,
+        walker_params,
+        walker_std,
+        si_mask,
+        walker_g_ref,
+        walker_restraints,
+    ):
+        """One MALA step carrying ``(energy, force)`` across steps with exact PRNG order."""
+        dtype = walkers.dtype
+        alpha_scalar = np.asarray(_alpha, dtype=dtype)
+        drift_scale = np.asarray(_alpha * _dt_si / _gamma_si, dtype=dtype)
+        restraint_scale = np.asarray(_dt_si / _gamma_si, dtype=dtype)
+        noise_scale = np.asarray(numpy.sqrt(2.0 * _dt_si * _kT / _gamma_si), dtype=dtype)
+        inv_kT = np.asarray(1.0 / _kT, dtype=dtype)
+
+        next_key, noise_key = random.split(walker_key, 2)
+        drift_cur = -drift_scale * (force_cur * si_mask)
+        if walker_restraints is not None:
+            drift_cur = drift_cur - restraint_scale * restraint_force_cur
+        noise = random.normal(noise_key, shape=walkers.shape, dtype=dtype)
+        proposal = wrap_pbc(walkers + drift_cur + noise_scale * noise, _periodic_mask)
+
+        next_key, accept_key = random.split(next_key, 2)
+        energy_prop, force_prop = energy_and_forces(
+            walker_params, walker_std, proposal, walker_g_ref, False
+        )
+        drift_prop = -drift_scale * (force_prop * si_mask)
+        if walker_restraints is not None:
+            lo, hi, kl, kh = walker_restraints
+            restraint_force_prop = apply_restraints(lo, hi, kl, kh, proposal)
+            restraint_energy_prop = restraint_energy(proposal, walker_restraints)
+            drift_prop = drift_prop - restraint_scale * restraint_force_prop
+        else:
+            restraint_force_prop = None
+            restraint_energy_prop = None
+
+        displacement = periodic_delta(proposal - walkers)
+        log_q_fwd = log_wrapped_gaussian(displacement - drift_cur, proposal_var)
+        log_q_bwd = log_wrapped_gaussian(-displacement - drift_prop, proposal_var)
+        delta_energy = alpha_scalar * (energy_prop - energy_cur) * si_mask
+        if walker_restraints is not None:
+            delta_energy = delta_energy + (restraint_energy_prop - restraint_energy_cur)
+        log_accept = -delta_energy * inv_kT + log_q_bwd - log_q_fwd
+        uniform_draw = random.uniform(accept_key, shape=log_accept.shape, dtype=log_accept.dtype)
+        accept = np.log(uniform_draw) < log_accept
+
+        next_walkers = np.where(accept[:, None], proposal, walkers)
+        next_energy = np.where(accept, energy_prop, energy_cur)
+        next_force = np.where(accept[:, None], force_prop, force_cur)
+        if walker_restraints is not None:
+            next_restraint_force = np.where(
+                accept[:, None], restraint_force_prop, restraint_force_cur
+            )
+            next_restraint_energy = np.where(accept, restraint_energy_prop, restraint_energy_cur)
+        else:
+            next_restraint_force = None
+            next_restraint_energy = None
+        accepted_fraction = np.mean(accept, dtype=np.float32)
+        return (
+            next_walkers,
+            next_key,
+            next_energy,
+            next_force,
+            next_restraint_force,
+            next_restraint_energy,
+            accepted_fraction,
+        )
+
     def core_step(
         si, xi_key, si_key, params_packed, std, masks, xi, Jxi, pos, ids, bias_shape, g_ref=None
     ):
         """Advance the walkers, returning the bias, state updates and optional MALA fraction."""
         next_xi_key, _ = random.split(xi_key, 2)
-        next_si_key, si_noise_subkey = random.split(si_key, 2)
 
         if _walker_dtype is None:
             # Fuse xi and si force evaluation for XLA efficiency
             pts_fused = np.concatenate([xi.reshape(1, -1), si], axis=0)
-
             if _metropolis:
                 values_x, forces = energy_and_forces(params_packed, std, pts_fused, g_ref, True)
+                energy_cur = values_x[1:]
+                force_cur = forces[1:]
             else:
                 forces = cv_forces(params_packed, std, pts_fused, g_ref)
+                energy_cur = None
+                force_cur = forces[1:]
 
             # ``masks`` holds 1.0 or 0.0 for the (xi, si) warmup regimes, decided on the host
             xi_mask = np.asarray(masks[0], dtype=forces.dtype)
             si_mask = np.asarray(masks[1], dtype=forces.dtype)
-
-            force = (forces[0:1] * xi_mask).flatten()
-            si_forces = forces[1:] * si_mask
-            e_x = values_x[1:] if _metropolis else None
-            params_w, std_w, g_ref_w = params_packed, std, g_ref
-            si_w = si
-            restraints_w = si_restraints
+            force_xi = (forces[0:1] * xi_mask).flatten()
+            cv_bias = _eval_cv_bias(force_xi, xi)
+            walkers = si
+            walker_params, walker_std, walker_g_ref = params_packed, std, g_ref
+            walker_restraints = si_restraints
         else:
             cv_bias = phys_cv_bias(params_packed, std, xi, masks[0], g_ref)
             dtype = _walker_dtype
-            si_w = np.asarray(si, dtype=dtype)
-            params_w = _cast_floating_tree(params_packed, dtype)
-            std_w = np.asarray(std, dtype=dtype)
-            g_ref_w = None if g_ref is None else np.asarray(g_ref, dtype=dtype)
+            walkers = np.asarray(si, dtype=dtype)
+            walker_params = _cast_floating_tree(params_packed, dtype)
+            walker_std = np.asarray(std, dtype=dtype)
+            walker_g_ref = None if g_ref is None else np.asarray(g_ref, dtype=dtype)
             si_mask = np.asarray(masks[1], dtype=dtype)
             if _metropolis:
-                e_x, forces_si = energy_and_forces(params_w, std_w, si_w, g_ref_w, False)
+                energy_cur, force_cur = energy_and_forces(
+                    walker_params, walker_std, walkers, walker_g_ref, False
+                )
             else:
-                forces_si = cv_forces(params_w, std_w, si_w, g_ref_w, has_physical_row=False)
-                e_x = None
-            si_forces = forces_si * si_mask
-            restraints_w = (
-                None
-                if si_restraints is None
-                else tuple(np.asarray(arr, dtype=dtype) for arr in si_restraints)
-            )
-
-        if _walker_dtype is None:
-            cv_bias = (1.0 - _alpha) * force
-            if xi_restraints is not None:
-                lo, hi, kl, kh = xi_restraints
-                f_rest = apply_restraints(lo, hi, kl, kh, xi.reshape(_method_dims))
-                cv_bias = cv_bias + (-f_rest)
+                energy_cur = None
+                force_cur = cv_forces(
+                    walker_params, walker_std, walkers, walker_g_ref, has_physical_row=False
+                )
+            walker_restraints = _cast_restraints(si_restraints, dtype)
 
         bias = np.reshape(Jxi.T @ cv_bias, bias_shape)
-
         if external_force_fn is not None:
             eforce, _ = external_force_fn(pos, ids)
             bias -= np.asarray(eforce, dtype=bias.dtype)
 
-        w_dtype = si_w.dtype
-        si_step = -np.asarray(_alpha * _dt_si / _gamma_si, dtype=w_dtype) * si_forces
-        _si_noise = random.normal(si_noise_subkey, shape=si_w.shape, dtype=w_dtype)
-        si_step = si_step + (
-            np.asarray(numpy.sqrt(2.0 * _dt_si * _kT / _gamma_si), dtype=w_dtype) * _si_noise
-        )
-
-        if restraints_w is not None:
-            lo, hi, kl, kh = restraints_w
-            f_rest = apply_restraints(lo, hi, kl, kh, si_w)
-            si_step = si_step - (np.asarray(_dt_si / _gamma_si, dtype=w_dtype) * f_rest)
-
-        si_wrapped = wrap_pbc(si_w + si_step, _periodic_mask)
-        accepted_fraction = None
         if _metropolis:
-            # Metropolis-Hastings correction of the Euler-Langevin proposal (MALA).
-            next_si_key, accept_key = random.split(next_si_key, 2)
-            alpha_dt_gamma = np.asarray(_alpha * _dt_si / _gamma_si, dtype=w_dtype)
-            dt_gamma = np.asarray(_dt_si / _gamma_si, dtype=w_dtype)
-            mu_x = -alpha_dt_gamma * si_forces
-            e_y, f_y = energy_and_forces(params_w, std_w, si_wrapped, g_ref_w, False)
-            mu_y = -alpha_dt_gamma * (f_y * si_mask)
-            if restraints_w is not None:
-                mu_x -= dt_gamma * f_rest
-                mu_y -= dt_gamma * apply_restraints(lo, hi, kl, kh, si_wrapped)
-            d = periodic_delta(si_wrapped - si_w)
-            log_q_fwd = log_wrapped_gaussian(d - mu_x, proposal_var)
-            log_q_bwd = log_wrapped_gaussian(-d - mu_y, proposal_var)
-            delta = np.asarray(_alpha, dtype=w_dtype) * (e_y - e_x) * si_mask
-            delta += restraint_energy(si_wrapped, restraints_w) - restraint_energy(
-                si_w, restraints_w
+            if walker_restraints is not None:
+                lo, hi, kl, kh = walker_restraints
+                restraint_force_cur = apply_restraints(lo, hi, kl, kh, walkers)
+                restraint_energy_cur = restraint_energy(walkers, walker_restraints)
+            else:
+                restraint_force_cur = None
+                restraint_energy_cur = None
+            next_walkers, next_si_key, _, _, _, _, accepted_fraction = _mala_transition(
+                walkers,
+                si_key,
+                energy_cur,
+                force_cur,
+                restraint_force_cur,
+                restraint_energy_cur,
+                walker_params,
+                walker_std,
+                si_mask,
+                walker_g_ref,
+                walker_restraints,
             )
-            log_a = -delta * np.asarray(1.0 / _kT, dtype=w_dtype) + log_q_bwd - log_q_fwd
-            u = random.uniform(accept_key, shape=log_a.shape, dtype=log_a.dtype)
-            accept = np.log(u) < log_a
-            si_wrapped = np.where(accept[:, None], si_wrapped, si_w)
-            accepted_fraction = np.mean(accept, dtype=np.float32)
-        return bias, si_wrapped, next_xi_key, next_si_key, accepted_fraction
+        else:
+            next_si_key, noise_key = random.split(si_key, 2)
+            w_dtype = walkers.dtype
+            walker_forces = force_cur * si_mask
+            si_step = -np.asarray(_alpha * _dt_si / _gamma_si, dtype=w_dtype) * walker_forces
+            si_noise = random.normal(noise_key, shape=walkers.shape, dtype=w_dtype)
+            si_step = si_step + (
+                np.asarray(numpy.sqrt(2.0 * _dt_si * _kT / _gamma_si), dtype=w_dtype) * si_noise
+            )
+            if walker_restraints is not None:
+                lo, hi, kl, kh = walker_restraints
+                f_rest = apply_restraints(lo, hi, kl, kh, walkers)
+                si_step = si_step - (np.asarray(_dt_si / _gamma_si, dtype=w_dtype) * f_rest)
+            next_walkers = wrap_pbc(walkers + si_step, _periodic_mask)
+            accepted_fraction = None
+        return bias, next_walkers, next_xi_key, next_si_key, accepted_fraction
 
     if _metropolis:
 
         def walker_scan(si, si_key, params_packed, std, si_mask_val, g_ref, n_steps):
+            """Run ``n_steps`` cached MALA steps, returning ``(si, si_key, accepted_sum)``."""
             dtype = _walker_dtype if _walker_dtype is not None else si.dtype
-            si_init = np.asarray(si, dtype=dtype)
-            params_w = _cast_floating_tree(params_packed, _walker_dtype)
-            std_w = np.asarray(std, dtype=dtype)
-            g_ref_w = None if g_ref is None else np.asarray(g_ref, dtype=dtype)
+            walkers_init = np.asarray(si, dtype=dtype)
+            walker_params = _cast_floating_tree(params_packed, _walker_dtype)
+            walker_std = np.asarray(std, dtype=dtype)
+            walker_g_ref = None if g_ref is None else np.asarray(g_ref, dtype=dtype)
             si_mask = np.asarray(si_mask_val, dtype=dtype)
-            alpha_w = np.asarray(_alpha, dtype=dtype)
-            alpha_dt_gamma = np.asarray(_alpha * _dt_si / _gamma_si, dtype=dtype)
-            dt_gamma = np.asarray(_dt_si / _gamma_si, dtype=dtype)
-            noise_scale = np.asarray(numpy.sqrt(2.0 * _dt_si * _kT / _gamma_si), dtype=dtype)
-            inv_kT = np.asarray(1.0 / _kT, dtype=dtype)
-            restraints_w = (
-                None
-                if si_restraints is None
-                else tuple(np.asarray(arr, dtype=dtype) for arr in si_restraints)
+            walker_restraints = _cast_restraints(si_restraints, dtype)
+
+            energy_init, force_init = energy_and_forces(
+                walker_params, walker_std, walkers_init, walker_g_ref, False
+            )
+            if walker_restraints is not None:
+                lo, hi, kl, kh = walker_restraints
+                restraint_force_init = apply_restraints(lo, hi, kl, kh, walkers_init)
+                restraint_energy_init = restraint_energy(walkers_init, walker_restraints)
+            else:
+                restraint_force_init = None
+                restraint_energy_init = None
+            init_carry = (
+                walkers_init,
+                si_key,
+                energy_init,
+                force_init,
+                restraint_force_init,
+                restraint_energy_init,
             )
 
-            e_x0, f_x0 = energy_and_forces(params_w, std_w, si_init, g_ref_w, False)
-            if restraints_w is not None:
-                lo, hi, kl, kh = restraints_w
-                f_rx0 = apply_restraints(lo, hi, kl, kh, si_init)
-                e_rx0 = restraint_energy(si_init, restraints_w)
-                init_carry = (si_init, si_key, e_x0, f_x0, f_rx0, e_rx0)
-            else:
-                init_carry = (si_init, si_key, e_x0, f_x0)
-
             def step_body(carry, _):
-                if restraints_w is not None:
-                    cur_si, cur_key, e_x, f_x, f_rx, e_rx = carry
-                else:
-                    cur_si, cur_key, e_x, f_x = carry
-                next_key, noise_key = random.split(cur_key, 2)
-                si_forces = f_x * si_mask
-                mu_x = -alpha_dt_gamma * si_forces
-                if restraints_w is not None:
-                    mu_x = mu_x - dt_gamma * f_rx
-                noise = random.normal(noise_key, shape=cur_si.shape, dtype=dtype)
-                prop_si = wrap_pbc(cur_si + mu_x + noise_scale * noise, _periodic_mask)
-
-                next_key, accept_key = random.split(next_key, 2)
-                e_y, f_y = energy_and_forces(params_w, std_w, prop_si, g_ref_w, False)
-                mu_y = -alpha_dt_gamma * (f_y * si_mask)
-                if restraints_w is not None:
-                    lo, hi, kl, kh = restraints_w
-                    f_ry = apply_restraints(lo, hi, kl, kh, prop_si)
-                    e_ry = restraint_energy(prop_si, restraints_w)
-                    mu_y = mu_y - dt_gamma * f_ry
-                d = periodic_delta(prop_si - cur_si)
-                log_q_fwd = log_wrapped_gaussian(d - mu_x, proposal_var)
-                log_q_bwd = log_wrapped_gaussian(-d - mu_y, proposal_var)
-                delta = alpha_w * (e_y - e_x) * si_mask
-                if restraints_w is not None:
-                    delta = delta + (e_ry - e_rx)
-                log_a = -delta * inv_kT + log_q_bwd - log_q_fwd
-                u = random.uniform(accept_key, shape=log_a.shape, dtype=log_a.dtype)
-                accept = np.log(u) < log_a
-                next_si = np.where(accept[:, None], prop_si, cur_si)
-                next_e = np.where(accept, e_y, e_x)
-                next_f = np.where(accept[:, None], f_y, f_x)
-                acc_frac = np.mean(accept, dtype=np.float32)
-                if restraints_w is not None:
-                    next_fr = np.where(accept[:, None], f_ry, f_rx)
-                    next_er = np.where(accept, e_ry, e_rx)
-                    return (next_si, next_key, next_e, next_f, next_fr, next_er), acc_frac
-                return (next_si, next_key, next_e, next_f), acc_frac
+                (
+                    cur_walkers,
+                    cur_key,
+                    energy_cur,
+                    force_cur,
+                    restraint_force_cur,
+                    restraint_energy_cur,
+                ) = carry
+                (
+                    next_walkers,
+                    next_key,
+                    next_energy,
+                    next_force,
+                    next_restraint_force,
+                    next_restraint_energy,
+                    accepted_fraction,
+                ) = _mala_transition(
+                    cur_walkers,
+                    cur_key,
+                    energy_cur,
+                    force_cur,
+                    restraint_force_cur,
+                    restraint_energy_cur,
+                    walker_params,
+                    walker_std,
+                    si_mask,
+                    walker_g_ref,
+                    walker_restraints,
+                )
+                return (
+                    next_walkers,
+                    next_key,
+                    next_energy,
+                    next_force,
+                    next_restraint_force,
+                    next_restraint_energy,
+                ), accepted_fraction
 
             final_carry, acc_series = scan(step_body, init_carry, None, length=int(n_steps))
-            final_si, final_key = final_carry[0], final_carry[1]
-            return final_si, final_key, np.sum(acc_series, dtype=np.float64)
+            final_walkers, final_key = final_carry[0], final_carry[1]
+            return final_walkers, final_key, np.sum(acc_series, dtype=np.float64)
+
     else:
         walker_scan = None
 
@@ -561,11 +645,13 @@ def _build_independence_move(
         def kde(block):
             d = block[:, None, :] - centers[None, :, :]
             d = d - per * size * np.round(d / size)
-            log_kernel = -d**2 / (2.0 * sigma**2)
+            log_kernel = -(d**2) / (2.0 * sigma**2)
             if periodic.any():
-                left = -(d - size)**2 / (2.0 * sigma**2)
-                right = -(d + size)**2 / (2.0 * sigma**2)
-                log_kernel = np.where(mask, np.logaddexp(log_kernel, np.logaddexp(left, right)), log_kernel)
+                left = -((d - size) ** 2) / (2.0 * sigma**2)
+                right = -((d + size) ** 2) / (2.0 * sigma**2)
+                log_kernel = np.where(
+                    mask, np.logaddexp(log_kernel, np.logaddexp(left, right)), log_kernel
+                )
             return jax.nn.logsumexp(np.sum(log_kernel, axis=-1), axis=1)
 
         lse = jax.lax.map(kde, padded.reshape(n_chunks, chunk, dims)).reshape(-1)[:n]
@@ -652,11 +738,14 @@ def build_host_update(
         return rows, idx
 
     walker_scan = kernel.get("walker_scan")
-    if walker_scan is not None and steps_per_epoch is not None and cv_eval is not None:
+    decoupled_walkers = (
+        walker_scan is not None and steps_per_epoch is not None and cv_eval is not None
+    )
+    if decoupled_walkers:
         phys_cv_bias = kernel["phys_cv_bias"]
         has_phys_bias = bool(kernel.get("has_physical_bias", True))
         ext_force = kernel.get("external_force_fn")
-        spe = int(steps_per_epoch)
+        epoch_steps = int(steps_per_epoch)
 
         @partial(jit, static_argnames=("xi_log",))
         def phys_step(step_state, params_packed, std, masks, snapshot, g_ref=None, *, xi_log):
@@ -691,35 +780,25 @@ def build_host_update(
             next_acc = batch_acc if mala_acceptance is None else mala_acceptance + batch_acc
             return next_si, next_si_key, next_acc
 
-        def _walker_flush_steps(k):
-            is_warm_end = si_warm > 0 and k == si_warm
-            if not (is_warm_end or _due(k, period_si) or k % spe == 0):
+        def _walker_flush_steps(step_count):
+            # Compute flush chunk purely from ``step_count`` so repeated OpenMM
+            # once_per_step callbacks and checkpoint restarts reproduce exact chunks.
+            is_warm_end = si_warm > 0 and step_count == si_warm
+            if not (is_warm_end or _due(step_count, period_si) or step_count % epoch_steps == 0):
                 return 0
-            epoch_prev = ((k - 1) // spe) * spe
-            warm_prev = si_warm if (0 < si_warm < k) else 0
-            p_prev = ((k - 1) // period_si) * period_si
-            si_log_prev = p_prev if p_prev > offset else 0
-            prev_flush = max(0, epoch_prev, warm_prev, si_log_prev)
-            return k - prev_flush
+            prev_epoch_step = ((step_count - 1) // epoch_steps) * epoch_steps
+            prev_warm_step = si_warm if (0 < si_warm < step_count) else 0
+            prev_si_log_raw = ((step_count - 1) // period_si) * period_si
+            prev_si_log_step = prev_si_log_raw if prev_si_log_raw > offset else 0
+            prev_flush = max(0, prev_epoch_step, prev_warm_step, prev_si_log_step)
+            return step_count - prev_flush
 
-        def update(snapshot, state):
-            if isinstance(snapshot.positions, jax.core.Tracer):
-                raise RuntimeError(
-                    "VESPER keeps its step counter on the host and cannot be traced inside a "
-                    "compiled simulation loop; run the backend without compiling its step "
-                    "(for JAX MD, call `pysages.run(method, ..., jit_compile=False)`)."
-                )
-            ncalls = state.ncalls
-            masks = mask_table[(ncalls >= xi_warm, ncalls >= si_warm)]
-            ncalls = ncalls + 1
-            xi_log = _due(ncalls, period_xi)
-            previous, train = state.step, state.train
-            g_ref = train.g_ref if capped else None
+        def _advance_step(previous, train, masks, snapshot, step_count, g_ref, xi_log):
             xi, bias, xi_key, *written = phys_step(
                 previous, train.nn_packed, train.nn.std, masks, snapshot, g_ref=g_ref, xi_log=xi_log
             )
             rows, idx = written if xi_log else (previous.xi_epoch_rows, previous.xi_write_idx)
-            n_walk = _walker_flush_steps(ncalls)
+            n_walk = _walker_flush_steps(step_count)
             if n_walk > 0:
                 si, si_key, mala_acceptance = advance_walkers(
                     previous.si,
@@ -737,39 +816,52 @@ def build_host_update(
                     previous.si_key,
                     previous.mala_acceptance,
                 )
-            new = StepState(xi, bias, si, xi_key, si_key, rows, idx, mala_acceptance)
-            if _due(ncalls, period_si):
-                rows, idx = log_si(train.si_epoch_rows, train.si_write_idx, new.si)
-                train = train._replace(si_epoch_rows=rows, si_write_idx=idx)
-            if epoch_fn is not None and ncalls % spe == 0:
-                train = epoch_fn(train, new.xi_epoch_rows, numpy.int32(ncalls // spe - 1))
-            return VesperState(new, train, ncalls)
+            return StepState(xi, bias, si, xi_key, si_key, rows, idx, mala_acceptance)
 
-        update.step = phys_step
-        update.log_si = log_si
-        update.advance_walkers = advance_walkers
-        return update
+        step_fn = phys_step
+    else:
 
-    @partial(jit, static_argnames=("xi_log",))
-    def step(step_state, params_packed, std, masks, snapshot, g_ref=None, *, xi_log):
-        data = helpers.query(snapshot)
-        xi, Jxi = cv(data)
-        pos = data.positions[:, :3]
-        ids = data.indices
-        bias, si, xi_key, si_key, accepted_fraction = core_step(
-            step_state.si, step_state.xi_key, step_state.si_key, params_packed, std, masks,
-            xi, Jxi, pos, ids, bias_shape, g_ref,
-        )  # fmt: skip
-        mala_acceptance = step_state.mala_acceptance
-        if accepted_fraction is not None:
-            step_acceptance = np.asarray((accepted_fraction, 1), dtype=np.float64)
-            mala_acceptance = (
-                step_acceptance if mala_acceptance is None else mala_acceptance + step_acceptance
+        @partial(jit, static_argnames=("xi_log",))
+        def step(step_state, params_packed, std, masks, snapshot, g_ref=None, *, xi_log):
+            data = helpers.query(snapshot)
+            xi, Jxi = cv(data)
+            pos = data.positions[:, :3]
+            ids = data.indices
+            bias, si, xi_key, si_key, accepted_fraction = core_step(
+                step_state.si,
+                step_state.xi_key,
+                step_state.si_key,
+                params_packed,
+                std,
+                masks,
+                xi,
+                Jxi,
+                pos,
+                ids,
+                bias_shape,
+                g_ref,
             )
-        if not xi_log:
-            return xi, bias, si, xi_key, si_key, mala_acceptance
-        rows, idx = _write_xi(step_state, xi)
-        return xi, bias, si, xi_key, si_key, mala_acceptance, rows, idx
+            mala_acceptance = step_state.mala_acceptance
+            if accepted_fraction is not None:
+                step_acceptance = np.asarray((accepted_fraction, 1), dtype=np.float64)
+                mala_acceptance = (
+                    step_acceptance
+                    if mala_acceptance is None
+                    else mala_acceptance + step_acceptance
+                )
+            if not xi_log:
+                return xi, bias, si, xi_key, si_key, mala_acceptance
+            rows, idx = _write_xi(step_state, xi)
+            return xi, bias, si, xi_key, si_key, mala_acceptance, rows, idx
+
+        def _advance_step(previous, train, masks, snapshot, _step_count, g_ref, xi_log):
+            xi, bias, si, xi_key, si_key, mala_acceptance, *written = step(
+                previous, train.nn_packed, train.nn.std, masks, snapshot, g_ref=g_ref, xi_log=xi_log
+            )
+            rows, idx = written if xi_log else (previous.xi_epoch_rows, previous.xi_write_idx)
+            return StepState(xi, bias, si, xi_key, si_key, rows, idx, mala_acceptance)
+
+        step_fn = step
 
     def update(snapshot, state):
         if isinstance(snapshot.positions, jax.core.Tracer):
@@ -784,11 +876,7 @@ def build_host_update(
         xi_log = _due(ncalls, period_xi)
         previous, train = state.step, state.train
         g_ref = train.g_ref if capped else None
-        xi, bias, si, xi_key, si_key, mala_acceptance, *written = step(
-            previous, train.nn_packed, train.nn.std, masks, snapshot, g_ref=g_ref, xi_log=xi_log
-        )
-        rows, idx = written if xi_log else (previous.xi_epoch_rows, previous.xi_write_idx)
-        new = StepState(xi, bias, si, xi_key, si_key, rows, idx, mala_acceptance)
+        new = _advance_step(previous, train, masks, snapshot, ncalls, g_ref, xi_log)
         if _due(ncalls, period_si):
             rows, idx = log_si(train.si_epoch_rows, train.si_write_idx, new.si)
             train = train._replace(si_epoch_rows=rows, si_write_idx=idx)
@@ -796,8 +884,10 @@ def build_host_update(
             train = epoch_fn(train, new.xi_epoch_rows, numpy.int32(ncalls // steps_per_epoch - 1))
         return VesperState(new, train, ncalls)
 
-    update.step = step
+    update.step = step_fn
     update.log_si = log_si
+    if decoupled_walkers:
+        update.advance_walkers = advance_walkers
     return update
 
 

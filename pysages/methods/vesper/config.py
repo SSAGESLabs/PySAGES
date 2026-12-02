@@ -371,8 +371,9 @@ class WalkerIndependence:
 
     sigma: float = 0.2
         Width of the KDE kernel in units of the collective variables. On periodic axes the
-        kernel uses the minimum-image difference and neglects the other images, so ``sigma``
-        must not exceed one eighth of the period.
+        kernel sums the nearest image and its two neighbors (``±P``), so ``sigma`` must not
+        exceed one eighth of the period (keeping omitted images below ``exp(-64)`` relative
+        to the nearest).
 
     broad_weight: float = 0.1
         Weight of the broad component, in ``[0, 1]``.

@@ -10,6 +10,7 @@ pysages.methods.vesper
    pysages.methods.vesper.Training
    pysages.methods.vesper.SNIS
    pysages.methods.vesper.Exchange
+   pysages.methods.vesper.WalkerIndependence
    pysages.methods.vesper.VesperState
 
 .. rubric:: Method
@@ -38,6 +39,16 @@ The exchange is accepted on the configurations that are actually swapped, with t
 next epoch runs with (``Exchange(acceptance="current")``, the default). The runs of the paper
 computed the acceptance from the last logged configuration of each replica and the network
 before the fit; ``Exchange(acceptance="logged")`` reproduces them.
+
+By default, auxiliary walkers evolve under unadjusted Euler--Langevin dynamics. Setting
+``walker_metropolis=True`` adds a Metropolis--Hastings acceptance check (MALA) so the walkers
+sample ``exp(-alpha_k * E / kT)`` exactly even when a force clip is active; ``AuxiliaryWalkers``
+can select ``dtype="float32"`` or ``"float64"`` precision for the walkers, and
+``WalkerIndependence`` adds an optional per-epoch independence Metropolis--Hastings move built
+from a KDE of the epoch's physical samples. In ``Training``, setting ``lr_decay_t0`` (with
+``damp_lambda=1.0``) applies polynomial learning-rate decay across epochs, while
+``SNIS(center_log_weights=True, max_backtracks=...)`` makes the overlap bounds invariant to
+additive energy shifts and backtracks optimizer steps that leave the trust region.
 
 Several levels run as replicas that share the network and can exchange configurations, see
 :class:`pysages.methods.vesper.Exchange`. A ladder is run with the same

@@ -225,6 +225,8 @@ def build_helpers(context, sampling_method):
     # The force buffer lives as long as the context, so its view is built once.
     force_view = utils.cached_view(view)
 
+    # Methods may set ``_has_physical_bias = False`` on unbiased replicas (e.g. alpha == 1
+    # without active restraints or external force) to skip the GPU force-buffer sync.
     if not getattr(sampling_method, "_has_physical_bias", True):
 
         def bias(snapshot, state, sync_backend):
