@@ -6,7 +6,10 @@ This module defines "Context" classes for backends that do not provide a dedicat
 class to hold the simulation data.
 """
 
+from jax import tree_util
+
 from pysages.typing import Any, Callable, JaxArray, NamedTuple, Optional
+from pysages.utils.core import copy, dispatch
 
 JaxMDState = Any
 
@@ -29,6 +32,12 @@ class JaxMDContextState(NamedTuple):
 
     state: JaxMDState
     extras: Optional[dict]
+
+
+@dispatch(precedence=2)
+def copy(cs: JaxMDContextState, *args):  # noqa: F811 # pylint: disable=C0116,E0102
+    """Copies the leaves of the (pytree) state, keeping the `JaxMDContextState` type."""
+    return tree_util.tree_map(lambda x: copy(x, *args), cs)  # pylint: disable=E1120
 
 
 class JaxMDContext(NamedTuple):

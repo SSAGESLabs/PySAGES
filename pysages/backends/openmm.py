@@ -5,6 +5,7 @@ import importlib
 from functools import partial
 
 import jax
+import numpy
 import openmm_dlext as dlext
 from jax import jit
 from jax import numpy as np
@@ -29,8 +30,26 @@ openmm = try_import("openmm", "simtk.openmm")
 unit = try_import("openmm.unit", "simtk.unit")
 
 
+class _HostCapsule:
+    """Expose the OpenMM plugin's CPU DLPack capsule to NumPy."""
+
+    def __init__(self, capsule):
+        self.capsule = capsule
+
+    def __dlpack__(self):
+        return self.capsule
+
+
+def _host_view(capsule):
+    if not hasattr(numpy, "from_dlpack"):
+        raise RuntimeError("OpenMM on CPU requires NumPy 1.22 or later for live engine buffers")
+    if not hasattr(capsule, "__dlpack__"):
+        capsule = _HostCapsule(capsule)
+    return numpy.from_dlpack(capsule)
+
+
 class Sampler:
-    def __init__(self, context, sampling_method, callback: Callable):
+    def __init__(self, context, sampling_method, callback: Callable, *, once_per_step=False):
         force = Force()
         force.add_to(context)  # OpenMM will handle the lifetime of the force
 
@@ -46,13 +65,35 @@ class Sampler:
         self.snapshot = initial_snapshot
         self.state = initialize()
         self._restore = restore
+        last_step = None
+        state_before_step = None
 
         def update(timestep=0):
-            self.state = method_update(self.snapshot, self.state)
+            nonlocal last_step, state_before_step
+            if once_per_step:
+                # Some DLExt CUDA builds pass a constant callback timestamp.
+                timestep = context.getStepCount()
+            repeated = once_per_step and timestep == last_step
+            if once_per_step and not repeated:
+                state_before_step = self.state
+                last_step = timestep
+            # CUDA can retry a force evaluation without advancing the integrator.
+            # Recompute on the current engine buffers with the same pre-step RNG and state.
+            pre_step = state_before_step if repeated else self.state
+            self.state = method_update(self.snapshot, pre_step)
             bias(self.snapshot, self.state)
-            if self.callback:
+            if self.callback and not repeated:
                 self.callback(self.snapshot, self.state, timestep)
 
+        def run(step, timesteps):
+            nonlocal last_step, state_before_step
+            try:
+                return step(timesteps)
+            finally:
+                # A coupling or restore can replace sampler state between calls to step().
+                last_step = state_before_step = None
+
+        self.run = run
         force.set_callback_in(context, update)
 
     def restore(self, prev_snapshot):
@@ -61,22 +102,41 @@ class Sampler:
     def take_snapshot(self):
         return copy(self.snapshot)
 
+    def take_exchange_state(self):
+        """Read positions and velocities in OpenMM's particle order."""
+        state = self.context.getState(getPositions=True, getVelocities=True)
+        return (
+            state.getPositions(asNumpy=True).value_in_unit(unit.nanometer),
+            state.getVelocities(asNumpy=True).value_in_unit(unit.nanometer / unit.picosecond),
+        )
+
+    def restore_exchange_state(self, state):
+        """Replace the particle state while retaining the receiving integrator."""
+        positions, velocities = state
+        # The native setters maintain atom order, periodic offsets and the
+        # mixed-precision coordinate correction that the raw buffers omit.
+        self.context.setPositions(unit.Quantity(positions, unit.nanometer))
+        self.context.setVelocities(unit.Quantity(velocities, unit.nanometer / unit.picosecond))
+
     def _take_snapshot(self):
         context = self.context
         context_view = self.view
+        on_gpu = is_on_gpu(context_view)
+        # JAX may copy unaligned CPU buffers. Keep host views of those live engine
+        # buffers and let the JAX update read them on each invocation.
+        view = from_dlpack if on_gpu else _host_view
 
-        positions = from_dlpack(dlext.positions(context_view))
-        forces = from_dlpack(dlext.forces(context_view))
-        ids = from_dlpack(dlext.atom_ids(context_view))
+        positions = view(dlext.positions(context_view))
+        forces = view(dlext.forces(context_view))
+        ids = view(dlext.atom_ids(context_view))
 
-        velocities = from_dlpack(dlext.velocities(context_view))
-        if is_on_gpu(context_view):
+        velocities = view(dlext.velocities(context_view))
+        if on_gpu:
             vel_mass = velocities
+            check_device_array(positions)
         else:
-            inverse_masses = from_dlpack(dlext.inverse_masses(context_view))
+            inverse_masses = view(dlext.inverse_masses(context_view))
             vel_mass = (velocities, inverse_masses.reshape((-1, 1)))
-
-        check_device_array(positions)  # currently, we only support `DeviceArray`s
 
         box_vectors = context.getSystem().getDefaultPeriodicBoxVectors()
         a = box_vectors[0].value_in_unit(unit.nanometer)
@@ -142,9 +202,14 @@ def build_helpers(context, sampling_method):
         def adapt(biases):
             return np.int64(2**32 * biases.T)
 
+        def host_bias(biases):
+            return view(biases.block_until_ready())
+
     else:
         adapt = identity
         view = utils.view
+        # `numpy.asarray` of a jax CPU array waits for it and does not copy
+        host_bias = numpy.asarray
 
         def restore_vm(view, snapshot, prev_snapshot):
             # TODO: Check if we can omit modifying the masses
@@ -157,17 +222,29 @@ def build_helpers(context, sampling_method):
         def sync_forces():
             pass
 
-    def bias(snapshot, state, sync_backend):
-        """Adds the computed bias to the forces."""
-        if state.bias is None:
+    # The force buffer lives as long as the context, so its view is built once.
+    force_view = utils.cached_view(view)
+
+    # Methods may set ``_has_physical_bias = False`` on unbiased replicas (e.g. alpha == 1
+    # without active restraints or external force) to skip the GPU force-buffer sync.
+    if not getattr(sampling_method, "_has_physical_bias", True):
+
+        def bias(snapshot, state, sync_backend):
+            """Unbiased replica: physical bias is identically zero."""
             return
-        # Forces may be computed asynchronously on the GPU, so we need to
-        # synchronize them before applying the bias.
-        sync_backend()
-        biases = adapt(state.bias)
-        forces = view(snapshot.forces)
-        forces += view(biases.block_until_ready())
-        sync_forces()
+
+    else:
+
+        def bias(snapshot, state, sync_backend):
+            """Adds the computed bias to the forces."""
+            if state.bias is None:
+                return
+            # Forces may be computed asynchronously on the GPU, so we need to
+            # synchronize them before applying the bias.
+            sync_backend()
+            forces = force_view(snapshot.forces)
+            forces += host_bias(adapt(state.bias))
+            sync_forces()
 
     def dimensionality():
         return 3  # all OpenMM simulations boxes are 3-dimensional
@@ -188,12 +265,16 @@ def check_integrator(context):
         raise ValueError("Variable step size integrators are not supported")
 
 
-def bind(sampling_context: SamplingContext, callback: Callable, **kwargs):
+def bind(
+    sampling_context: SamplingContext, callback: Callable, *, openmm_once_per_step=False, **kwargs
+):
     # For OpenMM we need to store a Simulation object as the context,
     simulation = sampling_context.context
     context = simulation.context
     check_integrator(context)
     sampling_method = sampling_context.method
-    sampler = Sampler(context, sampling_method, callback)
-    sampling_context.run = simulation.step
+    sampler = Sampler(context, sampling_method, callback, once_per_step=openmm_once_per_step)
+    sampling_context.run = (
+        partial(sampler.run, simulation.step) if openmm_once_per_step else simulation.step
+    )
     return sampler

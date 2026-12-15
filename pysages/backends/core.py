@@ -6,6 +6,23 @@ from importlib import import_module
 from pysages.backends.contexts import JaxMDContext
 from pysages.typing import Callable, Optional
 
+#: Options of the backends that are applied when a method is bound to a simulation context, not
+#: when it runs. They are given to ``pysages.run`` (and ``run_replicas``) like the options of the
+#: backend ``run``, and split from them with :func:`split_bind_options`.
+BIND_OPTIONS = ("jit_compile", "openmm_once_per_step")
+
+
+def split_bind_options(kwargs: dict):
+    """
+    Separates the binding options (see ``BIND_OPTIONS``) from the other keyword arguments.
+
+    Returns the pair ``(bind_kwargs, run_kwargs)`` of dictionaries. The first goes to
+    ``SamplingContext``, which passes it to the backend ``bind``, and the second to the ``run``
+    function of the backend.
+    """
+    bind = {key: value for key, value in kwargs.items() if key in BIND_OPTIONS}
+    return bind, {key: value for key, value in kwargs.items() if key not in BIND_OPTIONS}
+
 
 class SamplingContext:
     """

@@ -120,3 +120,33 @@ tokenizer_lang = "en_US"
 spelling_word_list_filename = "pysages_wordlist.txt"
 spelling_show_suggestions = True
 spelling_warning = True
+
+
+def _gather_overload_signatures(app, what, name, obj, options, lines):
+    """Keep the overload signatures of a dispatched function together at the top.
+
+    plum combines the docstrings of all overloads of a function and autodoc turns each signature
+    into a ``py:function`` directive. The directive of an overload whose docstring has a
+    Parameters section lands after that section, where napoleon reads it as a parameter and the
+    ``*`` and ``**backend_kwargs`` of its signature become unbalanced emphasis. Moving the
+    directive blocks in front of the text leaves their content unchanged.
+    """
+    marker = ".. py:function:: "
+    blocks, rest, late, i = [], [], False, 0
+    while i < len(lines):
+        if lines[i].startswith(marker):
+            j = i + 1
+            while j < len(lines) and (lines[j].startswith("   ") or not lines[j].strip()):
+                j += 1
+            blocks.append(lines[i:j] if lines[j - 1] == "" else lines[i:j] + [""])
+            late = late or any(rest)
+            i = j
+        else:
+            rest.append(lines[i])
+            i += 1
+    if late:
+        lines[:] = [line for block in blocks for line in block] + rest
+
+
+def setup(app):
+    app.connect("autodoc-process-docstring", _gather_overload_signatures, priority=100)

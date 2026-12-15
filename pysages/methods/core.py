@@ -10,7 +10,7 @@ from sys import modules as sys_modules
 from jax import jit
 from plum import parametric
 
-from pysages.backends import SamplingContext
+from pysages.backends import SamplingContext, split_bind_options
 from pysages.colvars.core import build
 from pysages.grids import Grid, build_grid, get_info
 from pysages.methods.restraints import canonicalize
@@ -364,11 +364,19 @@ def _run(  # noqa: F811 # pylint: disable=C0116,E0102
         include writing a final configuration file. This function gets `context_args`
         unpacked just like `context_generator`.
 
+    **kwargs:
+        Options of the backend. The binding options (`jit_compile` for JAX MD, which can be
+        turned off for methods that cannot be traced) are applied when the method is bound to
+        the simulation context. The rest are passed to the backend `run` function.
+
     **Note**: All arguments must be pickable.
     """
     timesteps = int(timesteps)
 
-    sampling_context = SamplingContext(method, context_generator, callback, context_args)
+    bind_kwargs, kwargs = split_bind_options(kwargs)
+    sampling_context = SamplingContext(
+        method, context_generator, callback, context_args, **bind_kwargs
+    )
     context_args["context"] = sampling_context.context
     sampler = sampling_context.sampler
 
@@ -396,7 +404,10 @@ def _run(  # noqa: F811 # pylint: disable=C0116,E0102
     method = result.method
     callback = result.callbacks
 
-    sampling_context = SamplingContext(method, context_generator, callback, context_args)
+    bind_kwargs, kwargs = split_bind_options(kwargs)
+    sampling_context = SamplingContext(
+        method, context_generator, callback, context_args, **bind_kwargs
+    )
     context_args["context"] = sampling_context.context
     sampler = sampling_context.sampler
     prev_snapshot = result.snapshots

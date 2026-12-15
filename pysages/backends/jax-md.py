@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MIT
 # See LICENSE.md and CONTRIBUTORS.md at https://github.com/SSAGESLabs/PySAGES
 
+import numpy
 from jax import jit
 from jax import numpy as np
+from jax import tree_util
 from jax_md import dataclasses
 
-from pysages.backends.core import SamplingContext
+from pysages.backends.core import BIND_OPTIONS, SamplingContext
 from pysages.backends.snapshot import (
     Box,
     HelperMethods,
@@ -27,10 +29,41 @@ class Sampler:
         self.update = method_update
 
     def restore(self, prev_snapshot):
-        self.snapshot = prev_snapshot
+        """
+        Restores the simulation from a snapshot given by `take_snapshot`. If the snapshot carries
+        the integrator state (`extras["context_state"]`) it is installed as is, otherwise the
+        positions (and velocities and forces, when the integrator has them) are written into the
+        current integrator state.
+        """
+        prev_snapshot = tree_util.tree_map(_to_device, prev_snapshot)
+        extras = prev_snapshot.extras
+        if extras is not None and "context_state" in extras:
+            context_state = extras["context_state"]
+        else:
+            state = self.context_state.state
+            fields = dict(position=prev_snapshot.positions)
+            if hasattr(state, "velocity"):
+                fields["velocity"] = prev_snapshot.vel_mass[0]
+            if hasattr(state, "force"):
+                fields["force"] = prev_snapshot.forces
+            context_state = self.context_state._replace(state=dataclasses.replace(state, **fields))
+        self.context_state = context_state
+        # The snapshot given to the method update keeps the structure it has during a run.
+        self.snapshot = prev_snapshot._replace(extras=None)
 
     def take_snapshot(self):
-        return copy(self.snapshot)
+        """
+        Returns a copy of the snapshot of the current integrator state, which also carries the
+        integrator state (random key, thermostat variables, ...) as `extras["context_state"]`.
+        Note that `self.snapshot` is refreshed before each integration step, so it trails the
+        integrator by one step.
+        """
+        snapshot = update_snapshot(self.snapshot, self.context_state.state)
+        return copy(snapshot._replace(extras={"context_state": self.context_state}))
+
+
+def _to_device(x):
+    return np.asarray(x) if isinstance(x, numpy.ndarray) else x
 
 
 def take_snapshot(state, box, dt):
@@ -45,7 +78,7 @@ def take_snapshot(state, box, dt):
 
     check_device_array(positions)  # currently, we only support `DeviceArray`s
 
-    return Snapshot(positions, vel_mass, forces, ids, None, Box(box, origin), dt)
+    return Snapshot(positions, vel_mass, forces, ids, Box(box, origin), dt)
 
 
 def update_snapshot(snapshot, state):
@@ -120,7 +153,8 @@ def build_runner(context, sampler, jit_compile=True):
 def bind(sampling_context: SamplingContext, callback: Callable, **kwargs):
     context = sampling_context.context
     sampling_method = sampling_context.method
-    context_state = context.init_fn(**kwargs)
+    init_kwargs = {key: value for key, value in kwargs.items() if key not in BIND_OPTIONS}
+    context_state = context.init_fn(**init_kwargs)
     snapshot = take_snapshot(context_state.state, context.box, context.dt)
     helpers = build_helpers(context, sampling_method)
     method_bundle = sampling_method.build(snapshot, helpers)

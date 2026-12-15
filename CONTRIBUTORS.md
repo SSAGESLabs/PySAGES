@@ -25,6 +25,11 @@ details. Specific contributions to this repository are listed below
 - Ludwig Schneider
 - [Gustavo Pérez-Lemus](https://github.com/gustavor101)
 - [Siva Dassety](https://github.com/sivadasetty)
+- [Jay Kaplan](https://github.com/JayLKap) (VESPER)
+
+## Replica exchange and MBAR (`replicas`)
+
+- Jay Kaplan
 
 ## Machine Learning submodule (`ml`)
 

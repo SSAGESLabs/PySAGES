@@ -12,6 +12,7 @@ Methods available in PySAGES
    pysages.methods.ffs.FFS
    pysages.methods.funn.FUNN
    pysages.methods.metad.Metadynamics
+   pysages.methods.vesper.VESPER
    pysages.methods.umbrella_integration.UmbrellaIntegration
    pysages.methods.harmonic_bias.HarmonicBias
    pysages.methods.spline_string.SplineString
@@ -42,6 +43,7 @@ Abstract base classes
    module-pysages-methods-harmonic_bias
    module-pysages-methods-metad
    module-pysages-methods-umbrella
+   module-pysages-methods-vesper
    module-pysages-methods-string
    module-pysages-methods-utils
    module-pysages-methods-core
