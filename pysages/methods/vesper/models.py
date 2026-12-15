@@ -85,7 +85,7 @@ class MLP(MLPBase):
 @dataclass
 class Siren(MLPBase):
     """
-    Sinusoidal Representation Network as decribed in [1]
+    Sinusoidal Representation Network as described in [1]
 
     [1] Sitzmann, V., Martel, J., Bergman, A., Lindell, D., and Wetzstein, G. "Implicit
     neural representations with periodic activation functions." Advances in Neural

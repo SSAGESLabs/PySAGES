@@ -101,8 +101,8 @@ def test_openmm_cpu_bias_and_live_snapshot(openmm_cpu_simulation):
 def test_openmm_force_retry_reuses_pre_step_state(openmm_cpu_simulation, monkeypatch):
     from openmm import unit
 
-    from pysages.backends.core import SamplingContext
     from pysages.backends import openmm as backend
+    from pysages.backends.core import SamplingContext
 
     simulation = openmm_cpu_simulation()
     step = simulation.step
@@ -130,7 +130,8 @@ def test_openmm_force_retry_reuses_pre_step_state(openmm_cpu_simulation, monkeyp
     simulation.step = step_with_retry
     calls = []
     context = SamplingContext(
-        _bias(), lambda: simulation,
+        _bias(),
+        lambda: simulation,
         lambda _snapshot, state, timestep: calls.append((int(state.ncalls), timestep)),
         openmm_once_per_step=True,
     )
